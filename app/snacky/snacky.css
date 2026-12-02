@@ -1,0 +1,558 @@
+.sd-page {
+  position: fixed;
+  inset: 0;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  display: grid;
+  place-items: center;
+  background: radial-gradient(circle at 50% 30%, #3a2a6b, #14102b 70%);
+  overflow: hidden;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.sd-frame {
+  position: relative;
+  height: min(100dvh, 960px);
+  aspect-ratio: 9 / 16;
+  max-width: 100vw;
+  background: #000;
+  overflow: hidden;
+  box-shadow: 0 20px 80px rgba(0, 0, 0, 0.5);
+}
+
+@media (max-width: 600px) {
+  .sd-frame {
+    height: 100dvh;
+    width: 100vw;
+    aspect-ratio: auto;
+  }
+}
+
+.sd-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  -webkit-touch-callout: none;
+  display: block;
+}
+
+.sd-topbtns {
+  position: absolute;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  right: calc(12px + env(safe-area-inset-right, 0px));
+  display: flex;
+  gap: 8px;
+}
+
+.sd-icon {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(20, 20, 40, 0.55);
+  color: #fff;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+.sd-icon:hover {
+  background: rgba(20, 20, 40, 0.75);
+}
+
+.sd-boost {
+  width: auto;
+  min-width: 56px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.sd-boost:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.sd-boost.on {
+  background: #ffd54a;
+  color: #3a1c00;
+}
+
+.sd-coins {
+  position: absolute;
+  top: calc(14px + env(safe-area-inset-top, 0px));
+  left: calc(12px + env(safe-area-inset-left, 0px));
+  padding: 8px 12px;
+  border-radius: 999px;
+  background: rgba(20, 20, 40, 0.6);
+  color: #ffd54a;
+  font-weight: 800;
+  font-size: 15px;
+  pointer-events: none;
+}
+
+.sd-boosters {
+  position: absolute;
+  left: 50%;
+  bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  display: flex;
+  gap: 10px;
+}
+
+.sd-hint {
+  position: absolute;
+  left: 50%;
+  bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: rgba(20, 20, 40, 0.8);
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.sd-mute {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+}
+
+.sd-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  /* If the content is taller than the screen, scroll from the top instead of cutting the top off. */
+  justify-content: safe center;
+  overflow-y: auto;
+  gap: 12px;
+  padding: 24px;
+  text-align: center;
+  color: #fff;
+  background: linear-gradient(180deg, rgba(20, 16, 43, 0.35), rgba(20, 16, 43, 0.55));
+}
+
+/* Short phones (iPhone SE, or a browser with toolbars): tighten the overlays so the buttons stay on screen. */
+@media (max-height: 700px) {
+  .sd-overlay {
+    gap: 8px;
+    padding: 16px 20px;
+  }
+
+  .sd-h2 {
+    font-size: 26px;
+  }
+
+  .sd-sub {
+    margin: 0;
+    font-size: 15px;
+  }
+
+  .sd-btn {
+    padding: 11px 20px;
+  }
+
+  .sd-reward {
+    padding: 6px 12px;
+  }
+
+  .sd-gift-open {
+    font-size: 30px;
+  }
+}
+
+.sd-overlay--dim {
+  background: rgba(20, 16, 43, 0.62);
+  backdrop-filter: blur(3px);
+}
+
+.sd-overlay--top {
+  justify-content: flex-start;
+  padding-top: 40px;
+  background: rgba(20, 16, 43, 0.82);
+  backdrop-filter: blur(4px);
+}
+
+.sd-home {
+  position: absolute;
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  left: calc(16px + env(safe-area-inset-left, 0px));
+  color: #fff;
+  font-weight: 700;
+  font-size: 14px;
+  text-decoration: none;
+  opacity: 0.85;
+}
+
+.sd-title {
+  margin: 0;
+  font-size: clamp(54px, 15vw, 84px);
+  line-height: 0.92;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  color: #ffd54a;
+  text-shadow: 0 4px 0 #e0457b, 0 8px 24px rgba(0, 0, 0, 0.4);
+}
+
+.sd-tag {
+  margin: 4px 0 12px;
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.sd-h2 {
+  margin: 0;
+  font-size: 32px;
+  font-weight: 900;
+  color: #ffd54a;
+  text-shadow: 0 3px 0 #e0457b;
+}
+
+.sd-sub {
+  margin: 0 0 8px;
+  font-weight: 700;
+  font-size: 17px;
+}
+
+.sd-note,
+.sd-help {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.6;
+  opacity: 0.85;
+}
+
+.sd-stats {
+  display: flex;
+  gap: 16px;
+  font-weight: 700;
+  font-size: 14px;
+  margin-top: 6px;
+}
+
+.sd-btn {
+  width: min(260px, 100%);
+  padding: 14px 20px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-weight: 800;
+  font-size: 17px;
+  color: #2a1a4a;
+  background: #fff;
+  cursor: pointer;
+  box-shadow: 0 4px 0 rgba(0, 0, 0, 0.25);
+  transition: transform 0.1s;
+}
+
+.sd-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: 0 4px 0 rgba(0, 0, 0, 0.25);
+}
+
+.sd-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.sd-btn:active {
+  transform: translateY(2px);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.25);
+}
+
+.sd-btn--main {
+  color: #fff;
+  background: linear-gradient(135deg, #ff5d8f, #ff8a3d);
+  font-size: 20px;
+  padding: 16px 20px;
+}
+
+.sd-btn:focus-visible,
+.sd-cell:focus-visible,
+.sd-icon:focus-visible {
+  outline: 3px solid #ffd54a;
+  outline-offset: 2px;
+}
+
+.sd-stars {
+  display: inline-flex;
+  gap: 2px;
+  font-size: 22px;
+  color: rgba(255, 255, 255, 0.3);
+}
+
+.sd-stars .on {
+  color: #ffd54a;
+}
+
+.sd-grid {
+  width: min(340px, 100%);
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  padding: 4px;
+  align-content: start;
+}
+
+.sd-cell {
+  aspect-ratio: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 16px;
+  color: #2a1a4a;
+  background: #fff;
+  font: inherit;
+  cursor: pointer;
+}
+
+.sd-cell:disabled {
+  background: rgba(255, 255, 255, 0.15);
+  color: #fff;
+  cursor: not-allowed;
+}
+
+.sd-cell__n {
+  font-size: 22px;
+  font-weight: 900;
+}
+
+.sd-cell .sd-stars {
+  font-size: 12px;
+  color: rgba(42, 26, 74, 0.2);
+}
+
+.sd-cell .sd-stars .on {
+  color: #f5a400;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sd-btn {
+    transition: none;
+  }
+}
+
+/* ---- Star meter: 3 to 15 stars lead to a gift box that pays a free booster. ---- */
+.sd-meter {
+  width: min(320px, 100%);
+  padding: 10px 12px 8px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 2px solid rgba(255, 213, 74, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sd-meter--compact {
+  padding: 6px 10px 5px;
+  gap: 3px;
+}
+
+.sd-meter__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 2px;
+}
+
+.sd-meter__star {
+  font-size: 22px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.22);
+  transition: color 0.2s;
+}
+
+.sd-meter--compact .sd-meter__star {
+  font-size: 17px;
+}
+
+.sd-meter__star.on {
+  color: #ffd54a;
+  text-shadow: 0 0 8px rgba(255, 213, 74, 0.7), 0 2px 0 #c98a00;
+}
+
+/* A star that was just earned starts hidden, then pops in. */
+.sd-meter__star.new {
+  animation: sd-star-pop 0.55s cubic-bezier(0.2, 1.6, 0.4, 1) both;
+}
+
+.sd-meter__line {
+  flex: 1;
+  min-width: 6px;
+  height: 0;
+  border-top: 3px dotted rgba(255, 255, 255, 0.35);
+}
+
+.sd-meter__gift {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  font-size: 24px;
+  background: radial-gradient(circle at 35% 30%, #ff9ec4, #e0457b);
+  box-shadow: 0 3px 0 rgba(0, 0, 0, 0.3);
+}
+
+.sd-meter--compact .sd-meter__gift {
+  width: 32px;
+  height: 32px;
+  font-size: 19px;
+}
+
+.sd-meter--full .sd-meter__gift {
+  background: radial-gradient(circle at 35% 30%, #ffe27a, #ff9a1f);
+  box-shadow: 0 0 0 4px rgba(255, 213, 74, 0.35), 0 0 18px rgba(255, 213, 74, 0.9);
+  animation: sd-gift-bounce 0.9s ease-in-out infinite;
+}
+
+.sd-meter--many .sd-meter__star {
+  font-size: 14px;
+}
+
+.sd-meter--many.sd-meter--compact .sd-meter__star {
+  font-size: 12px;
+}
+
+/* The ready gift is a button. */
+.sd-meter__gift--btn {
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+}
+
+.sd-meter__gift--btn:active {
+  transform: scale(0.92);
+}
+
+/* Shown after the gift is opened. */
+.sd-gift-open {
+  font-size: 40px;
+  line-height: 1;
+  animation: sd-gift-bounce 0.9s ease-in-out 2;
+}
+
+/* A short banner when a gift is handed over without the player opening it. */
+.sd-toast {
+  position: absolute;
+  top: 76px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #ffd54a, #ff9a1f);
+  color: #3a2300;
+  font-weight: 900;
+  font-size: 14px;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  animation: sd-reward-in 0.5s cubic-bezier(0.2, 1.5, 0.4, 1) both;
+  pointer-events: none;
+}
+
+.sd-meter__label {
+  font-size: 13px;
+  font-weight: 800;
+  color: #fff;
+}
+
+.sd-meter--compact .sd-meter__label {
+  font-size: 12px;
+}
+
+.sd-meter--full .sd-meter__label {
+  color: #ffd54a;
+}
+
+/* Boosters just earned, shown on the cleared screen. */
+.sd-reward {
+  width: min(320px, 100%);
+  padding: 10px 14px;
+  border-radius: 18px;
+  background: linear-gradient(135deg, rgba(255, 213, 74, 0.3), rgba(255, 93, 143, 0.3));
+  border: 2px solid #ffd54a;
+  box-shadow: 0 0 22px rgba(255, 213, 74, 0.45);
+  animation: sd-reward-in 0.6s cubic-bezier(0.2, 1.5, 0.4, 1) both;
+}
+
+.sd-reward__title {
+  font-size: 17px;
+  font-weight: 900;
+  color: #ffd54a;
+}
+
+.sd-reward__line {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.sd-reward__line b {
+  color: #fff;
+  background: rgba(0, 0, 0, 0.25);
+  padding: 1px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+@keyframes sd-star-pop {
+  0% {
+    transform: scale(0.2) rotate(-40deg);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1) rotate(0);
+    opacity: 1;
+  }
+}
+
+@keyframes sd-gift-bounce {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+  }
+  50% {
+    transform: translateY(-4px) scale(1.1);
+  }
+}
+
+@keyframes sd-reward-in {
+  0% {
+    transform: scale(0.6);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sd-meter__star.new,
+  .sd-meter--full .sd-meter__gift,
+  .sd-gift-open,
+  .sd-toast,
+  .sd-reward {
+    animation: none;
+  }
+}

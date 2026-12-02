@@ -1,0 +1,2057 @@
+// Snacky Dash: a purple train slides through a hedge maze and eats colored fruit.
+// Swipe to slide the train until a wall or a crate stops it. Each crate unloads the cars of its color.
+// Bite your own train and the level restarts at once. No lives, no timers, no ads.
+
+import { parseLevel, initialState, stepOnce, isStop, crateBeside, activeColor, computeDots, CRATE_FILL, DX, DY, type Level, type LevelData, type State } from "./level";
+import levelData from "./levels.json";
+import complexData from "./levels-complex.json";
+
+export type Phase = "menu" | "playing" | "paused" | "crashed" | "complete";
+type Internal = Phase | "crashing";
+
+export interface Summary {
+  level: number;
+  eaten: number;
+  total: number;
+  delivered: number;
+  crashes: number;
+  stars: number;
+  /** The level failed because the train had no move left (not because it hit itself). */
+  stuck: boolean;
+  /** Crates filled and fruit eaten since the last payout, so a level resumed after a tail snip never pays twice. */
+  newCrates: number;
+  newEaten: number;
+}
+
+interface FruitColor {
+  name: string;
+  fill: string;
+  dark: string;
+}
+
+/** Everything an undo puts back: the train, the fruit on the field, the counters, and the crash count. */
+interface UndoSnap {
+  s: State;
+  prevPath: number[];
+  eaten: number;
+  delivered: number;
+  crashes: number;
+  appear: number[];
+  fruitIdx: number[];
+  fruitColor: number[];
+}
+
+interface Particle {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  life: number;
+  max: number;
+  color: string;
+  size: number;
+  text?: string;
+}
+
+const PALETTE: FruitColor[] = [
+  { name: "orange", fill: "#ff9a2e", dark: "#c25a0a" },
+  { name: "blue", fill: "#3d7bff", dark: "#1f4fc2" },
+  { name: "red", fill: "#e83b3b", dark: "#9e1c1c" },
+  { name: "green", fill: "#3dc24a", dark: "#1f8a2a" },
+  { name: "pink", fill: "#ff78c8", dark: "#c2338f" },
+  { name: "yellow", fill: "#ffd23a", dark: "#c99a00" },
+];
+
+const STANDARD_LEVELS = levelData as unknown as LevelData[];
+const COMPLEX_LEVELS = complexData as unknown as LevelData[];
+/** The level set in use. The complex set is the main game; ?maze=standard switches to the original 100 levels. */
+let LEVELS = COMPLEX_LEVELS;
+export const LEVEL_COUNT = COMPLEX_LEVELS.length;
+export function useMaze(name: "standard" | "complex") {
+  LEVELS = name === "complex" ? COMPLEX_LEVELS : STANDARD_LEVELS;
+}
+/** Coins to remove one board. */
+export const BOARD_COST = 100;
+/** Fruit one crate holds. A level ends when every crate is full. */
+export const CRATE_CAP = CRATE_FILL;
+
+/** Radius of a fruit as a fraction of a cell. The snake's body is exactly this wide. */
+const FRUIT_RADIUS = 0.34;
+
+/** Magnet booster: how long it lasts, and how far from the head it reaches, in cells. */
+export const MAGNET_SECONDS = 5;
+export const MAGNET_RADIUS = 3.5;
+
+/** The last cell before a stop takes this many times as long, so the train slows down onto it. */
+const STOP_SLOW = 1.4;
+/** A regeneration adds at least this many fruit, and a level starts with at least this many on the field. */
+const MIN_FIELD_FRUIT = 10;
+
+const rand = (a: number, b: number) => a + Math.random() * (b - a);
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
+const FONT = '"Montserrat", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
+
+function popcount(v: number) {
+  let n = 0;
+  while (v) {
+    n += v & 1;
+    v >>>= 1;
+  }
+  return n;
+}
+
+export class SnackyEngine {
+  private ctx: CanvasRenderingContext2D;
+  private W = 400;
+  private H = 700;
+  private dpr = 1;
+  private cs = 40;
+  private ox = 0;
+  private oy = 0;
+  private safeTop = 0; // iPhone notch / status bar height in CSS px
+
+  private n = 1;
+  private L: Level;
+  private s: State;
+  private total = 0;
+  private prevPath: number[] = [];
+  private dir = 1;
+  private sliding = false;
+  private queued = -1;
+  private acc = 0;
+  /** How long the animation of the last move takes, and whether it eases out (a move onto a stop). */
+  private moveDur = 0.2;
+  private moveEase = false;
+  /** The move onto a stop has happened, and the train is still animating the last bit before it rests. */
+  private stopping = false;
+  /** The train came to rest with every direction blocked. */
+  private stuck = false;
+  /** Seconds left of a crate wobbling after fruit lands in it. */
+  private crateShake = new Map<number, number>();
+  private phase: Internal = "menu";
+  private eaten = 0;
+  private delivered = 0;
+  /** Crates and fruit already paid out to the player. */
+  private paidCrates = 0;
+  private paidEaten = 0;
+  /** Snapshots taken at rest, one per swipe. Undo pops the latest. Cleared when undo would be an exploit. */
+  private undoStack: UndoSnap[] = [];
+  private undoListener: ((n: number) => void) | null = null;
+  /** Seconds of magnet left. While above 0, fruit near the head flies to its crate. */
+  private magnetT = 0;
+  private magnetShown = 0;
+  private magnetListener: ((secondsLeft: number) => void) | null = null;
+  /** Fruit in flight to a crate. The delivery already counted, so this is only the animation. t < 0 means waiting its turn. */
+  private flying: { from: number; to: number; k: number; t: number }[] = [];
+  /** Where the head is drawn this frame, so the magnet ring follows it while it slides. */
+  private headPos = { x: 0, y: 0 };
+  private crashes = 0;
+  private t = 0;
+  private crashT = 0;
+  private shake = 0;
+  private banner = 0;
+  private particles: Particle[] = [];
+  /** Crates that just finished and are fading away. */
+  private leaving: { cell: number; k: number; count: number; t: number }[] = [];
+  /** Seconds since each station's current crate appeared. Negative = waiting for the old crate to leave. */
+  private appear: number[] = [];
+  private raf = 0;
+  private last = 0;
+  private running = false;
+  private audio: AudioContext | null = null;
+  private muted = false;
+  private coins = 0;
+
+  constructor(
+    private canvas: HTMLCanvasElement,
+    private onPhase: (phase: Phase, s: Summary) => void,
+  ) {
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D not supported");
+    this.ctx = ctx;
+    this.L = parseLevel(LEVELS[0]);
+    this.s = initialState(this.L);
+  }
+
+  // ---------- lifecycle ----------
+  mount() {
+    this.running = true;
+    this.last = performance.now();
+    const loop = (now: number) => {
+      if (!this.running) return;
+      const dt = Math.min(0.05, (now - this.last) / 1000);
+      this.last = now;
+      this.update(dt);
+      this.render();
+      this.raf = requestAnimationFrame(loop);
+    };
+    this.raf = requestAnimationFrame(loop);
+  }
+
+  destroy() {
+    this.running = false;
+    cancelAnimationFrame(this.raf);
+    this.audio?.close().catch(() => {});
+  }
+
+  resize(w: number, h: number, dpr: number) {
+    this.W = Math.max(1, w);
+    this.H = Math.max(1, h);
+    this.dpr = dpr;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.layout();
+  }
+
+  setMuted(m: boolean) {
+    this.muted = m;
+  }
+
+  setSafeTop(px: number) {
+    this.safeTop = Math.max(0, px);
+    this.layout();
+  }
+
+  // ---------- public controls ----------
+  toMenu(previewLevel = 1) {
+    this.build(previewLevel);
+    this.phase = "menu";
+    this.emit();
+  }
+
+  /** fresh = true resets the crash count (new level or replay). */
+  start(n: number, fresh = true) {
+    this.unlockAudio();
+    if (fresh) this.crashes = 0;
+    this.build(n);
+    this.phase = "playing";
+    this.banner = 2.4;
+    this.emit();
+  }
+
+  restart() {
+    this.start(this.n, false);
+  }
+
+  pause() {
+    if (this.phase !== "playing") return;
+    this.phase = "paused";
+    this.emit();
+  }
+
+  resume() {
+    if (this.phase !== "paused") return;
+    this.phase = "playing";
+    this.last = performance.now();
+    this.emit();
+  }
+
+  get level() {
+    return this.n;
+  }
+
+  get levelCount() {
+    return LEVELS.length;
+  }
+
+  /**
+   * Swipe. From rest, the train slides in direction d until a wall or crate stops it.
+   * A swipe during a slide waits and applies when the train stops.
+   */
+  steer(d: number) {
+    if (this.phase !== "playing") return;
+    if (!this.sliding) {
+      if (stepOnce(this.L, this.s, d) !== "wall") this.pushUndo(); // a swipe straight into a wall changes nothing, so it is not undoable
+      this.dir = d;
+      this.sliding = true;
+      this.stopping = false;
+      this.moveDur = this.interval();
+      this.moveEase = false;
+      this.acc = this.moveDur; // move on the next frame
+    } else {
+      this.queued = d;
+    }
+  }
+
+  // ---------- internals ----------
+  private build(n: number) {
+    this.n = n;
+    this.L = parseLevel(LEVELS[(n - 1) % LEVELS.length]);
+    this.s = initialState(this.L);
+    // Crates take 9 fruit each, and new fruit keeps appearing until every crate is full.
+    // Every crate in every station's queue counts, so a color can be in several crates.
+    this.total = this.L.stationColors.reduce((a, c) => a + c.length, 0) * CRATE_CAP;
+    this.prevPath = this.path(this.s);
+    this.dir = 1;
+    this.sliding = false;
+    this.queued = -1;
+    this.acc = 0;
+    this.stopping = false;
+    this.stuck = false;
+    this.crateShake.clear();
+    this.moveEase = false;
+    this.moveDur = this.interval();
+    this.eaten = 0;
+    this.delivered = 0;
+    this.paidCrates = 0;
+    this.paidEaten = 0;
+    this.magnetT = 0;
+    this.flying = [];
+    this.notifyMagnet();
+    this.clearUndo(); // also tells the UI, so the button greys out instead of staying lit with nothing to undo
+    this.particles = [];
+    this.leaving = [];
+    this.appear = this.L.stationCell.map(() => 9);
+    this.t = 0;
+    this.crashT = 0;
+    this.shake = 0;
+    this.layout();
+    this.refill(true); // a level starts with at least 10 fruit on the field
+  }
+
+  private path(s: State) {
+    return [s.head, ...s.body];
+  }
+
+  private remaining() {
+    return this.total - this.gotTotal();
+  }
+
+  private summary(): Summary {
+    return {
+      level: this.n,
+      eaten: Math.min(this.eaten, this.total),
+      total: this.total,
+      delivered: this.delivered,
+      crashes: this.crashes,
+      stuck: this.stuck,
+      newCrates: Math.max(0, Math.floor(this.delivered / CRATE_CAP) - this.paidCrates),
+      newEaten: Math.max(0, Math.min(this.eaten, this.total) - this.paidEaten),
+      stars: this.crashes === 0 ? 3 : this.crashes <= 2 ? 2 : 1,
+    };
+  }
+
+  private emit() {
+    if (this.phase === "crashing") return;
+    this.onPhase(this.phase, this.summary());
+  }
+
+  private interval() {
+    // Speeds up gently with the level, from 8 to 12 cells per second.
+    return 1 / Math.min(12, 8 + (this.n - 1) * 0.05);
+  }
+
+  /** Called after the train stops. A queued swipe starts the next slide right away. */
+  private afterStop() {
+    if (this.queued >= 0) {
+      if (stepOnce(this.L, this.s, this.queued) !== "wall") this.pushUndo();
+      this.dir = this.queued;
+      this.queued = -1;
+      this.sliding = true;
+      this.stopping = false;
+      this.moveDur = this.interval();
+      this.moveEase = false;
+      this.acc = this.moveDur; // the next slide starts right away
+    } else {
+      this.sliding = false;
+      this.checkStuck();
+    }
+  }
+
+  private step() {
+    const r = stepOnce(this.L, this.s, this.dir);
+    if (r === "body") {
+      this.crash();
+      return;
+    }
+    if (r === "wall") {
+      this.prevPath = this.path(this.s);
+      this.sliding = false;
+      this.afterStop();
+      return;
+    }
+
+    if (r.moved) this.prevPath = this.path(this.s);
+    const gotBefore = this.gotTotal();
+    this.s = r.state;
+    if (!r.moved) this.prevPath = this.path(this.s);
+    // A move onto a stop takes longer and eases out, so the train slows down onto the dot.
+    this.moveEase = r.stop;
+    this.moveDur = this.interval() * (r.stop ? STOP_SLOW : 1);
+
+    if (r.ate >= 0) {
+      this.eaten++;
+      this.burst(this.s.head, [PALETTE[r.ate].fill, "#fff"], 8);
+      this.tone(620 + Math.min(this.s.cars.length, 20) * 14, 0.08, "triangle", 0.05, 900);
+    }
+    if (r.delivered > 0) {
+      // Only fruit that fits in the crate counts. Anything past a full crate is dropped and not counted.
+      const fitted = this.gotTotal() - gotBefore;
+      this.delivered += fitted;
+      this.crateShake.set(r.crateCell, 0.4);
+      this.burst(r.crateCell, [PALETTE[r.crate].fill, "#fff", "#ffd54a"], 18, `+${fitted}`);
+      this.tone(520, 0.12, "triangle", 0.07, 1040);
+      this.tone(780, 0.16, "triangle", 0.06, undefined, 0.1);
+    }
+    if (r.replaced) {
+      // The crate is full: it fades away, then the station's next crate (if any) pops in.
+      this.leaving.push({ cell: r.crateCell, k: r.crate, count: CRATE_CAP, t: 0 });
+      this.appear[this.L.crateAt[r.crateCell]] = -0.7;
+      this.burst(r.crateCell, ["#ffd54a", "#fff", PALETTE[r.crate].fill], 14);
+    }
+
+    if (this.done()) {
+      this.win();
+      return;
+    }
+    this.refill();
+    // Keep animating until the head has actually arrived, then rest (see update).
+    if (r.stop) this.stopping = true;
+  }
+
+  /** True when every direction is blocked (wall, board, closed gate, own body, or backing up). */
+  private noMoves() {
+    for (let d = 0; d < 4; d++) {
+      if (typeof stepOnce(this.L, this.s, d) === "object") return false;
+    }
+    return true;
+  }
+
+  /** At rest with nowhere to go: the level is failed, and the player can restart. */
+  private checkStuck() {
+    if (this.phase !== "playing" || !this.noMoves()) return;
+    this.stuck = true;
+    this.crash();
+  }
+
+  private crash() {
+    if (this.phase !== "playing") return;
+    this.phase = "crashing";
+    this.magnetT = 0;
+    this.notifyMagnet();
+    this.notifyUndo();
+    this.crashT = 0;
+    this.crashes++;
+    this.shake = 0.5;
+    this.sliding = false;
+    this.tone(180, 0.35, "sawtooth", 0.09, 40);
+    this.burst(this.s.head, ["#fff", "#ff5d8f", "#ffb3c6"], 16);
+  }
+
+  /** Call after paying out a summary. Whatever it counted is not paid again later in the same level. */
+  markPaid() {
+    this.paidCrates = Math.floor(this.delivered / CRATE_CAP);
+    this.paidEaten = Math.min(this.eaten, this.total);
+  }
+
+  /** Tell the UI how many whole seconds of magnet are left (0 when off). Called when that number changes. */
+  setMagnetListener(fn: (secondsLeft: number) => void) {
+    this.magnetListener = fn;
+    fn(Math.ceil(this.magnetT));
+  }
+
+  private notifyMagnet() {
+    const shown = Math.ceil(this.magnetT);
+    if (shown === this.magnetShown) return;
+    this.magnetShown = shown;
+    this.magnetListener?.(shown);
+  }
+
+  get magnetActive() {
+    return this.magnetT > 0;
+  }
+
+  /** Switch the magnet on for 5 seconds. The caller charges the booster. Does nothing while it is already on. */
+  activateMagnet(): boolean {
+    if (this.phase !== "playing" || this.magnetT > 0) return false;
+    this.magnetT = MAGNET_SECONDS;
+    this.notifyMagnet();
+    this.tone(300, 0.2, "sawtooth", 0.05, 700);
+    this.pullFruit();
+    return true;
+  }
+
+  /**
+   * Every fruit within the magnet's reach of the head that has a crate wanting its color goes straight into
+   * that crate. Fruit with no matching crate is left alone. The delivery counts at once; the fruit just flies.
+   */
+  private pullFruit() {
+    const L = this.L;
+    const hx = this.s.head % L.cols;
+    const hy = Math.floor(this.s.head / L.cols);
+    const r2 = MAGNET_RADIUS * MAGNET_RADIUS;
+    let st = this.s;
+    let pulled = 0;
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      const fi = L.fruitIdx[c];
+      if (fi < 0 || !(st.mask & (1 << fi))) continue;
+      const dx = (c % L.cols) - hx;
+      const dy = Math.floor(c / L.cols) - hy;
+      if (dx * dx + dy * dy > r2) continue;
+      const k = L.fruitColor[fi];
+      let station = -1;
+      for (let i = 0; i < L.stationCell.length; i++) {
+        if (activeColor(L, st, i) === k && (this.appear[i] ?? 9) >= 0) {
+          station = i;
+          break;
+        }
+      }
+      if (station < 0) continue;
+      const shift = 4 * station;
+      const have = (st.dl >> shift) & 15;
+      const replaced = have + 1 >= CRATE_CAP;
+      st = {
+        ...st,
+        mask: st.mask & ~(1 << fi),
+        dl: (st.dl & ~(15 << shift)) | ((replaced ? 0 : have + 1) << shift),
+        sq: replaced ? st.sq + (1 << (3 * station)) : st.sq,
+      };
+      this.eaten++;
+      this.delivered++;
+      const cell = L.stationCell[station];
+      this.flying.push({ from: c, to: cell, k, t: -pulled * 0.07 });
+      this.crateShake.set(cell, 0.4);
+      if (replaced) {
+        this.leaving.push({ cell, k, count: CRATE_CAP, t: 0 });
+        this.appear[station] = -0.7;
+        this.burst(cell, ["#ffd54a", "#fff", PALETTE[k].fill], 14);
+      }
+      pulled++;
+    }
+    if (!pulled) return;
+    this.s = st;
+    this.tone(700 + Math.min(pulled, 6) * 60, 0.1, "triangle", 0.05, 1100);
+    if (this.done()) {
+      this.win();
+      return;
+    }
+    this.refill();
+  }
+
+  /** Tell the UI how many undos are left. Called on every change. */
+  setUndoListener(fn: (n: number) => void) {
+    this.undoListener = fn;
+    fn(this.undoStack.length);
+  }
+
+  /** Reports 0 whenever the level is not in play, so the failed screen never offers undo. */
+  private notifyUndo() {
+    this.undoListener?.(this.phase === "playing" ? this.undoStack.length : 0);
+  }
+
+  private pushUndo() {
+    const L = this.L;
+    this.undoStack.push({
+      s: this.s,
+      prevPath: this.prevPath,
+      eaten: this.eaten,
+      delivered: this.delivered,
+      crashes: this.crashes,
+      appear: [...this.appear],
+      fruitIdx: [...L.fruitIdx],
+      fruitColor: [...L.fruitColor],
+    });
+    if (this.undoStack.length > 300) this.undoStack.shift();
+    this.notifyUndo();
+  }
+
+  private clearUndo() {
+    this.undoStack = [];
+    this.notifyUndo();
+  }
+
+  /** Can undo right now: on the field with a swipe to take back. Works mid-slide too. Never on the failed screen. */
+  get canUndo() {
+    return this.phase === "playing" && this.undoStack.length > 0;
+  }
+
+  /**
+   * Undo the last swipe. Puts back the train, its fruit, the crates and the crash count from before it.
+   * Coins are never refunded: coins paid for a crate stay paid, so a crate is only ever paid once.
+   */
+  undo(): boolean {
+    if (!this.canUndo) return false;
+    const u = this.undoStack.pop()!;
+    this.s = u.s;
+    this.prevPath = u.prevPath;
+    this.eaten = u.eaten;
+    this.delivered = u.delivered;
+    this.crashes = u.crashes;
+    this.appear = u.appear;
+    this.L.fruitIdx.set(u.fruitIdx);
+    this.L.fruitColor.splice(0, this.L.fruitColor.length, ...u.fruitColor);
+    this.particles = [];
+    this.leaving = [];
+    this.crateShake.clear();
+    // Cancel any slide in progress and any swipe waiting behind it: the train is back at rest.
+    this.sliding = false;
+    this.queued = -1;
+    this.stuck = false;
+    this.stopping = false;
+    this.moveEase = false;
+    this.moveDur = this.interval();
+    this.acc = 0;
+    this.shake = 0;
+    this.phase = "playing";
+    this.tone(440, 0.08, "triangle", 0.05, 330);
+    this.notifyUndo();
+    this.emit();
+    return true;
+  }
+
+  /** True when the level failed and a tail snip can pick it back up. */
+  get canSnip() {
+    return this.phase === "crashed";
+  }
+
+  /**
+   * Snip the tail: every fruit on the train goes into a matching crate (anything past a full crate is dropped),
+   * the rest of the train is cut off, and play resumes from where the head stopped. The caller charges the coins.
+   */
+  snipTail() {
+    if (this.phase !== "crashed") return false;
+    this.clearUndo();
+    const L = this.L;
+    let st = this.s;
+    let moved = true;
+    while (moved && st.cars.length) {
+      moved = false;
+      for (let i = 0; i < L.stationCell.length; i++) {
+        const k = activeColor(L, st, i);
+        if (k < 0) continue;
+        const n = st.cars.filter((c) => c === k).length;
+        if (!n) continue;
+        const shift = 4 * i;
+        const have = (st.dl >> shift) & 15;
+        const fit = Math.min(n, CRATE_CAP - have);
+        const replaced = have + fit >= CRATE_CAP;
+        const dl = (st.dl & ~(15 << shift)) | ((replaced ? 0 : have + fit) << shift);
+        const sq = replaced ? st.sq + (1 << (3 * i)) : st.sq;
+        st = { ...st, cars: st.cars.filter((c) => c !== k), dl, sq };
+        this.delivered += fit;
+        const cell = L.stationCell[i];
+        this.crateShake.set(cell, 0.4);
+        this.burst(cell, [PALETTE[k].fill, "#fff", "#ffd54a"], 14, `+${fit}`);
+        if (replaced) {
+          this.leaving.push({ cell, k, count: CRATE_CAP, t: 0 });
+          this.appear[i] = -0.7;
+        }
+        moved = true;
+      }
+    }
+    // The tail is cut: only the head is left on the road.
+    this.s = { ...st, body: [], cars: [] };
+    this.prevPath = this.path(this.s);
+    this.sliding = false;
+    this.stopping = false;
+    this.queued = -1;
+    this.stuck = false;
+    this.acc = 0;
+    this.moveEase = false;
+    this.moveDur = this.interval();
+    this.tone(660, 0.1, "triangle", 0.07, 990);
+    this.tone(880, 0.14, "triangle", 0.06, undefined, 0.1);
+    this.phase = "playing";
+    if (this.done()) {
+      this.win();
+      return true;
+    }
+    this.refill();
+    this.checkStuck();
+    this.emit();
+    return true;
+  }
+
+  private win() {
+    this.phase = "complete";
+    this.magnetT = 0;
+    this.notifyMagnet();
+    this.sliding = false;
+    this.burst(this.s.head, ["#ffd54a", "#ff8fc2", "#7ad7ff", "#9be58b"], 40);
+    this.tone(523, 0.12, "triangle", 0.07);
+    this.tone(659, 0.12, "triangle", 0.07, undefined, 0.12);
+    this.tone(784, 0.25, "triangle", 0.07, undefined, 0.24);
+    this.emit();
+  }
+
+  private burst(cell: number, colors: string[], count: number, text?: string) {
+    const p = this.center(cell);
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: p.x,
+        y: p.y,
+        vx: rand(-140, 140),
+        vy: rand(-240, -40),
+        life: 0,
+        max: rand(0.5, 0.9),
+        color: colors[i % colors.length],
+        size: rand(3, 6),
+        text: i === 0 ? text : undefined,
+      });
+    }
+  }
+
+  // ---------- update ----------
+  private update(dt: number) {
+    this.t += dt;
+    this.shake = Math.max(0, this.shake - dt * 1.5);
+    this.banner = Math.max(0, this.banner - dt);
+    for (const p of this.particles) {
+      p.life += dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.vy += 420 * dt;
+    }
+    this.particles = this.particles.filter((p) => p.life < p.max);
+    for (const c of this.leaving) c.t += dt;
+    this.leaving = this.leaving.filter((c) => c.t < 0.7);
+    this.appear = this.appear.map((a) => a + dt);
+    for (const f of this.flying) f.t += dt;
+    this.flying = this.flying.filter((f) => f.t < 0.5);
+    if (this.magnetT > 0 && this.phase === "playing") {
+      this.magnetT = Math.max(0, this.magnetT - dt);
+      if (this.magnetT > 0) this.pullFruit();
+      this.notifyMagnet();
+    }
+    for (const [cell, left] of this.crateShake) {
+      if (left <= dt) this.crateShake.delete(cell);
+      else this.crateShake.set(cell, left - dt);
+    }
+
+    if (this.phase === "playing" && this.sliding) {
+      this.acc += dt;
+      let guard = 0;
+      while (this.phase === "playing" && this.sliding && guard++ < 3) {
+        if (this.acc < this.moveDur) break; // wait until the last move has finished animating
+        this.acc -= this.moveDur;
+        if (this.stopping) {
+          // The slow-down onto the stop is done, so the train is at rest now.
+          this.stopping = false;
+          this.acc = 0;
+          this.sliding = false;
+          this.afterStop();
+          break;
+        }
+        this.step();
+      }
+    } else if (this.phase === "playing") {
+      this.acc = 0;
+    } else if (this.phase === "crashing") {
+      this.crashT += dt;
+      if (this.crashT > 0.7) {
+        this.phase = "crashed";
+        this.emit();
+      }
+    }
+  }
+
+  // ---------- audio ----------
+  private unlockAudio() {
+    if (this.audio || typeof window === "undefined") return;
+    const AC =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) return;
+    this.audio = new AC();
+    if (this.audio.state === "suspended") this.audio.resume().catch(() => {});
+  }
+
+  private tone(f: number, d: number, type: OscillatorType = "sine", vol = 0.06, f2?: number, delay = 0) {
+    if (this.muted || !this.audio) return;
+    const ac = this.audio;
+    const t0 = ac.currentTime + delay;
+    const o = ac.createOscillator();
+    const g = ac.createGain();
+    o.type = type;
+    o.frequency.setValueAtTime(f, t0);
+    if (f2) o.frequency.exponentialRampToValueAtTime(f2, t0 + d);
+    g.gain.setValueAtTime(vol, t0);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + d);
+    o.connect(g).connect(ac.destination);
+    o.start(t0);
+    o.stop(t0 + d + 0.02);
+  }
+
+  // ---------- layout & rendering ----------
+  private layout() {
+    const { cols, rows } = this.L;
+    const hud = Math.round(clamp(this.H * 0.13, 70, 110));
+    // The field uses nearly the full width and most of the height between the HUD and the bottom bar.
+    const avW = this.W - 12;
+    const avH = this.H - this.safeTop - hud - 40;
+    this.cs = Math.max(4, Math.min(avW / cols, avH / rows) * 1.12);
+    this.ox = (this.W - this.cs * cols) / 2;
+    this.oy = this.safeTop + hud + (avH - this.cs * rows) / 2 + 10;
+  }
+
+  private center(c: number) {
+    const cols = this.L.cols;
+    const x = c % cols;
+    const y = Math.floor(c / cols);
+    return { x: this.ox + (x + 0.5) * this.cs, y: this.oy + (y + 0.5) * this.cs };
+  }
+
+  /** Grass blades drawn once into an offscreen canvas, so the lawn has texture without costing time every frame. */
+  private grassTex: HTMLCanvasElement | null = null;
+  private grassKey = "";
+
+  private buildGrassTexture() {
+    if (typeof document === "undefined") return null;
+    const key = `${this.W}x${this.H}@${this.dpr}`;
+    if (this.grassTex && this.grassKey === key) return this.grassTex;
+    const c = document.createElement("canvas");
+    c.width = Math.max(1, Math.round(this.W * this.dpr));
+    c.height = Math.max(1, Math.round(this.H * this.dpr));
+    const g = c.getContext("2d");
+    if (!g) return null;
+    g.scale(this.dpr, this.dpr);
+    // A fixed seed, so the lawn looks the same every time and never flickers.
+    let seed = 20261201;
+    const r = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    g.lineCap = "round";
+    g.lineWidth = 1.3;
+    const blades = Math.round((this.W * this.H) / 70);
+    for (let i = 0; i < blades; i++) {
+      const x = r() * this.W;
+      const y = r() * this.H;
+      const len = 4 + r() * 7;
+      const lean = (r() - 0.5) * 5;
+      const roll = r();
+      g.strokeStyle = roll < 0.45 ? "rgba(235,255,150,0.30)" : roll < 0.9 ? "rgba(15,85,20,0.26)" : "rgba(255,255,255,0.14)";
+      g.beginPath();
+      g.moveTo(x, y);
+      g.quadraticCurveTo(x + lean * 0.3, y - len * 0.6, x + lean, y - len);
+      g.stroke();
+    }
+    this.grassTex = c;
+    this.grassKey = key;
+    return c;
+  }
+
+  private drawGrass() {
+    const { ctx, W, H } = this;
+    const g = ctx.createRadialGradient(W / 2, H * 0.45, W * 0.1, W / 2, H * 0.45, Math.max(W, H) * 0.8);
+    g.addColorStop(0, "#9aea5c");
+    g.addColorStop(0.55, "#74cc3a");
+    g.addColorStop(1, "#4b9d26");
+    ctx.fillStyle = g;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+    const tex = this.buildGrassTexture();
+    if (tex) ctx.drawImage(tex, 0, 0, W, H);
+    // soft vignette so the lawn frames the maze
+    const v = ctx.createRadialGradient(W / 2, H * 0.5, Math.min(W, H) * 0.45, W / 2, H * 0.5, Math.max(W, H) * 0.75);
+    v.addColorStop(0, "rgba(0,40,0,0)");
+    v.addColorStop(1, "rgba(0,40,0,0.3)");
+    ctx.fillStyle = v;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+
+  /** Boards block a road cell. Each shows its coin price, green when the player can afford it. */
+  private drawBoards() {
+    const { ctx, cs, L } = this;
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      if (!L.board[c]) continue;
+      const p = this.center(c);
+      const w = cs * 0.96;
+      const h = cs * 0.8;
+      // soft drop shadow
+      ctx.fillStyle = "rgba(0,0,0,0.3)";
+      ctx.beginPath();
+      ctx.roundRect(p.x - w / 2 + cs * 0.02, p.y - h / 2 + cs * 0.08, w, h, cs * 0.06);
+      ctx.fill();
+      // three planks
+      for (let i = 0; i < 3; i++) {
+        const py = p.y - h / 2 + (i * h) / 3;
+        ctx.fillStyle = i % 2 ? "#b87a3a" : "#c98a45";
+        ctx.beginPath();
+        ctx.roundRect(p.x - w / 2, py, w, h / 3 - cs * 0.02, cs * 0.05);
+        ctx.fill();
+        ctx.strokeStyle = "#4a2a10";
+        ctx.lineWidth = Math.max(1, cs * 0.035);
+        ctx.stroke();
+        // lit top edge of the plank
+        ctx.strokeStyle = "rgba(255,235,190,0.45)";
+        ctx.lineWidth = Math.max(1, cs * 0.03);
+        ctx.beginPath();
+        ctx.moveTo(p.x - w / 2 + cs * 0.06, py + cs * 0.035);
+        ctx.lineTo(p.x + w / 2 - cs * 0.06, py + cs * 0.035);
+        ctx.stroke();
+      }
+      // price tag
+      const afford = this.coins >= BOARD_COST;
+      const tr = cs * 0.27;
+      ctx.fillStyle = afford ? "#ffd23a" : "#9a9a9a";
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, tr, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = afford ? "#a56a00" : "#555";
+      ctx.lineWidth = Math.max(1.5, cs * 0.05);
+      ctx.stroke();
+      ctx.fillStyle = afford ? "#5a3300" : "#333";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = `900 ${cs * 0.26}px ${FONT}`;
+      ctx.fillText(String(BOARD_COST), p.x, p.y + cs * 0.01);
+    }
+  }
+
+  /**
+   * Bridges. The road over the crossing is an asphalt deck that curves in an S, with a green border and a
+   * shadow on the grass. The road underneath shows as dark rounded arches in the grass on either side.
+   * The deck runs along the over axis; it starts and ends on the cell edges, so it joins the roads next to it.
+   */
+  private drawBridgeDecks() {
+    const { ctx, cs, L } = this;
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      const over = L.bridge[c];
+      if (over < 0) continue;
+      const p = this.center(c);
+      const w = cs; // length of the cell along the deck
+      const h = cs * 0.74; // asphalt width, same as the roads
+      const bend = cs * 0.13; // how far the S-curve sways off the middle
+      const curve = (x: number) => Math.sin((x / w) * Math.PI * 2) * bend;
+      const edge = (x: number, side: number) => curve(x) + side * (h / 2);
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      if (over === 1) ctx.rotate(Math.PI / 2);
+
+      // the road underneath: dark arches in the grass, one on each side of the deck
+      ctx.fillStyle = "#2d3138";
+      for (const side of [-1, 1]) {
+        const outer = side * (cs * 0.5);
+        const inner = side * (h / 2 - cs * 0.01);
+        const top = Math.min(outer, inner);
+        const bottom = Math.max(outer, inner);
+        ctx.beginPath();
+        ctx.roundRect(-h / 2, top, h, bottom - top, [cs * 0.3, cs * 0.3, 0, 0]);
+        ctx.fill();
+      }
+
+      const band = (grow: number, dy: number) => {
+        ctx.beginPath();
+        for (let i = 0; i <= 24; i++) {
+          const x = -w / 2 + (w * i) / 24;
+          const y = edge(x, -1) - grow + dy;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        for (let i = 24; i >= 0; i--) {
+          const x = -w / 2 + (w * i) / 24;
+          ctx.lineTo(x, edge(x, 1) + grow + dy);
+        }
+        ctx.closePath();
+      };
+
+      // green border and shadow, like the road edges
+      ctx.fillStyle = "rgba(0,30,0,0.5)";
+      band(cs * 0.12, cs * 0.12);
+      ctx.fill();
+      ctx.fillStyle = "#2f5f22";
+      band(cs * 0.13, 0);
+      ctx.fill();
+
+      // asphalt deck, a touch lighter than the road so it reads as raised
+      ctx.fillStyle = "#4a4f59";
+      band(0, 0);
+      ctx.fill();
+
+      // a lighter edge on each side of the deck
+      ctx.strokeStyle = "rgba(255,255,255,0.22)";
+      ctx.lineWidth = Math.max(1, cs * 0.03);
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        for (let i = 0; i <= 24; i++) {
+          const x = -w / 2 + (w * i) / 24;
+          const y = edge(x, side) - side * cs * 0.04;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  /**
+   * Every crossing is a stop. A marker sits in the middle of each one, and the crossing the train is
+   * waiting on gets a pulsing ring, so it's clear the train is waiting for the cross.
+   */
+  private drawDots() {
+    const { ctx, cs, L } = this;
+    const waitingAt = !this.sliding && this.phase === "playing" ? this.s.head : -1;
+    const pulse = 0.5 + 0.5 * Math.sin(this.t * 5);
+    for (let c = 0; c < L.dot.length; c++) {
+      if (!isStop(L, this.s, c)) continue;
+      const p = this.center(c);
+      const waiting = c === waitingAt;
+      // A dot beside a crate takes that crate's color, so it's clear what the train is stopping for.
+      const station = crateBeside(L, this.s, c);
+      const tint = station >= 0 ? PALETTE[activeColor(L, this.s, station)] : null;
+      if (waiting) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, cs * (0.34 + 0.06 * pulse), 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(255,213,74,${0.55 + 0.35 * pulse})`;
+        ctx.lineWidth = Math.max(3, cs * 0.07);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, cs * (waiting ? 0.2 : 0.13), 0, Math.PI * 2);
+      ctx.fillStyle = tint ? tint.fill : waiting ? "#fff3b0" : "rgba(255,255,255,0.9)";
+      ctx.fill();
+      ctx.strokeStyle = tint ? tint.dark : "#2f6b1e";
+      ctx.lineWidth = Math.max(1.5, cs * 0.03);
+      ctx.stroke();
+    }
+  }
+
+  /**
+   * Draws the under-pass train only where it can be seen going under a bridge: everywhere outside bridge
+   * cells, plus the two tunnel mouths beside each deck. Inside the deck the train is hidden, so its head
+   * can't poke out past the deck.
+   */
+  private clipUnderBridges(draw: () => void) {
+    const { ctx, cs, L, ox, oy, W, H } = this;
+    const hw = cs * 0.37; // half the width of the deck and the road under it
+    const half = cs * 0.5;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      if (L.bridge[c] < 0) continue;
+      const x0 = ox + (c % L.cols) * cs;
+      const y0 = oy + Math.floor(c / L.cols) * cs;
+      const cx = x0 + cs / 2;
+      const cy = y0 + cs / 2;
+      ctx.rect(x0, y0, cs, cs); // cancels the canvas rect inside the cell (evenodd)
+      if (L.bridge[c] === 1) {
+        // deck runs north-south, so trains pass under it east-west
+        ctx.rect(cx - half, cy - hw, half - hw, 2 * hw);
+        ctx.rect(cx + hw, cy - hw, half - hw, 2 * hw);
+      } else {
+        ctx.rect(cx - hw, cy - half, 2 * hw, half - hw);
+        ctx.rect(cx - hw, cy + hw, 2 * hw, half - hw);
+      }
+    }
+    ctx.clip("evenodd");
+    draw();
+    ctx.restore();
+  }
+
+  /** A gate fills its whole road cell, with a big arrow for the only direction it lets through. */
+  private drawGates() {
+    const { ctx, cs, L } = this;
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      const g = L.gateAt[c];
+      if (g < 0) continue;
+      const p = this.center(c);
+      const open = (L.gateDir[g] + ((this.s.gf >> g) & 1) * 2) % 4;
+      const ax = DX[open];
+      const ay = DY[open];
+      const s = cs * 0.92;
+
+      ctx.fillStyle = "#e0b040";
+      ctx.strokeStyle = "#7a5300";
+      ctx.lineWidth = Math.max(2, cs * 0.06);
+      ctx.beginPath();
+      ctx.roundRect(p.x - s / 2, p.y - s / 2, s, s, cs * 0.16);
+      ctx.fill();
+      ctx.stroke();
+
+      // arrow: a wide head with a short shaft, filling most of the block
+      const px = -ay;
+      const py = ax;
+      ctx.fillStyle = "#fff6c8";
+      ctx.beginPath();
+      ctx.moveTo(p.x + ax * cs * 0.34, p.y + ay * cs * 0.34);
+      ctx.lineTo(p.x + ax * cs * 0.02 + px * cs * 0.3, p.y + ay * cs * 0.02 + py * cs * 0.3);
+      ctx.lineTo(p.x + ax * cs * 0.02 + px * cs * 0.12, p.y + ay * cs * 0.02 + py * cs * 0.12);
+      ctx.lineTo(p.x - ax * cs * 0.3 + px * cs * 0.12, p.y - ay * cs * 0.3 + py * cs * 0.12);
+      ctx.lineTo(p.x - ax * cs * 0.3 - px * cs * 0.12, p.y - ay * cs * 0.3 - py * cs * 0.12);
+      ctx.lineTo(p.x + ax * cs * 0.02 - px * cs * 0.12, p.y + ay * cs * 0.02 - py * cs * 0.12);
+      ctx.lineTo(p.x + ax * cs * 0.02 - px * cs * 0.3, p.y + ay * cs * 0.02 - py * cs * 0.3);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  /** Cell under a point in CSS pixels relative to the canvas, or -1. */
+  cellAt(x: number, y: number): number {
+    const cx = Math.floor((x - this.ox) / this.cs);
+    const cy = Math.floor((y - this.oy) / this.cs);
+    if (cx < 0 || cy < 0 || cx >= this.L.cols || cy >= this.L.rows) return -1;
+    return cy * this.L.cols + cx;
+  }
+
+  /** True when a board blocks this cell. */
+  hasBoard(cell: number): boolean {
+    return cell >= 0 && this.L.board[cell] === 1;
+  }
+
+  /** Remove a board. The caller charges the coins. */
+  unblock(cell: number): boolean {
+    if (this.phase !== "playing" || !this.hasBoard(cell)) return false;
+    // Boards sit on passages that are walls in the level data, so removing one opens the wall too.
+    this.L.board[cell] = 0;
+    this.L.wall[cell] = 0;
+    computeDots(this.L);
+    this.clearUndo();
+    this.burst(cell, ["#c98a45", "#ffd23a", "#fff"], 14);
+    this.tone(330, 0.1, "square", 0.05, 660);
+    return true;
+  }
+
+  /** Coins the player has, so boards can show whether they are affordable. */
+  setCoins(n: number) {
+    this.coins = n;
+  }
+
+  /** Shuffle: every fruit still on the board moves to a new open cell, and the colors are shuffled too. */
+  shuffle(rnd: () => number = Math.random): boolean {
+    if (this.phase !== "playing") return false;
+    const { cols, rows, wall, crateAt, gateAt, bridge, board, fruitIdx, fruitColor } = this.L;
+    const remaining: number[] = [];
+    for (let i = 0; i < fruitColor.length; i++) if (this.s.mask & (1 << i)) remaining.push(i);
+    if (!remaining.length) return false;
+
+    const occupied = new Set<number>([this.s.head, ...this.s.body]);
+    const free: number[] = [];
+    for (let c = 0; c < cols * rows; c++) {
+      if (wall[c] || board[c] || crateAt[c] >= 0 || gateAt[c] >= 0 || bridge[c] >= 0 || occupied.has(c)) continue;
+      free.push(c);
+    }
+    if (free.length < remaining.length) return false;
+
+    const shuffleInPlace = <T>(arr: T[]) => {
+      for (let i = arr.length - 1; i > 0; i--) {
+        const j = Math.floor(rnd() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      return arr;
+    };
+    const cells = shuffleInPlace(free).slice(0, remaining.length);
+    const colors = shuffleInPlace(remaining.map((i) => fruitColor[i]));
+
+    fruitIdx.fill(-1);
+    remaining.forEach((i, j) => {
+      fruitIdx[cells[j]] = i;
+      fruitColor[i] = colors[j];
+    });
+    this.clearUndo();
+    return true;
+  }
+
+  private drawRoads() {
+    const { ctx, cs, L, ox, oy } = this;
+    const { cols, rows, wall } = L;
+    const cx = (c: number) => ox + ((c % cols) + 0.5) * cs;
+    const cy = (c: number) => oy + (Math.floor(c / cols) + 0.5) * cs;
+    const floor = (c: number) => !wall[c];
+
+    // Raised candy look: a drop shadow on the grass, the hedge border, a lit asphalt rim, then the asphalt.
+    // Each pass is opaque and shifted a little, so overlapping pieces never darken each other.
+    for (const [width, color, dy] of [
+      [cs * 0.92, "#3a7326", cs * 0.07],
+      [cs * 0.92, "#2f5f22", 0],
+      [cs * 0.74, "#5a606b", -cs * 0.015],
+      [cs * 0.7, "#3f434c", cs * 0.01],
+    ] as const) {
+      ctx.save();
+      ctx.translate(0, dy);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      for (let c = 0; c < cols * rows; c++) {
+        if (!floor(c)) continue;
+        const x = c % cols;
+        if (x + 1 < cols && floor(c + 1)) {
+          ctx.moveTo(cx(c), cy(c));
+          ctx.lineTo(cx(c + 1), cy(c + 1));
+        }
+        if (c + cols < cols * rows && floor(c + cols)) {
+          ctx.moveTo(cx(c), cy(c));
+          ctx.lineTo(cx(c + cols), cy(c + cols));
+        }
+      }
+      ctx.stroke();
+      ctx.fillStyle = color;
+      for (let c = 0; c < cols * rows; c++) {
+        if (!floor(c)) continue;
+        ctx.beginPath();
+        ctx.arc(cx(c), cy(c), width / 2, 0, Math.PI * 2);
+        ctx.fill();
+        // Fill the square between four touching floor cells so no hole shows in open areas.
+        if (c % cols < cols - 1 && c + cols + 1 < cols * rows && floor(c + 1) && floor(c + cols) && floor(c + cols + 1)) {
+          ctx.fillRect(cx(c), cy(c), cs, cs);
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  /** Fruit ball. ring = true adds a white outline and a drop shadow so it pops on the dark road. */
+  private fruitBall(x: number, y: number, r: number, k: number, ring = false) {
+    const { ctx } = this;
+    const col = PALETTE[k];
+    if (ring) {
+      // soft ground shadow only, no outline
+      ctx.fillStyle = "rgba(0,0,0,0.4)";
+      ctx.beginPath();
+      ctx.ellipse(x + r * 0.06, y + r * 0.84, r * 0.82, r * 0.28, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    void col;
+    this.fruitShape(x, y, r, k);
+  }
+
+  /** Radial fill for a fruit body, lit from the upper left. */
+  private fruitFill(x: number, y: number, r: number, light: string, mid: string, dark: string) {
+    const g = this.ctx.createRadialGradient(x - r * 0.35, y - r * 0.4, r * 0.08, x, y, r * 1.1);
+    g.addColorStop(0, light);
+    g.addColorStop(0.45, mid);
+    g.addColorStop(1, dark);
+    this.ctx.fillStyle = g;
+  }
+
+  private leaf(x: number, y: number, size: number, angle: number) {
+    const { ctx } = this;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    const g = ctx.createLinearGradient(0, -size * 0.4, size, size * 0.4);
+    g.addColorStop(0, "#7ddc4a");
+    g.addColorStop(1, "#2f9a2a");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.quadraticCurveTo(size * 0.55, -size * 0.6, size * 1.1, 0);
+    ctx.quadraticCurveTo(size * 0.55, size * 0.6, 0, 0);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(20,80,20,0.55)";
+    ctx.lineWidth = Math.max(1, size * 0.07);
+    ctx.beginPath();
+    ctx.moveTo(size * 0.05, 0);
+    ctx.lineTo(size * 0.95, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private stem(x1: number, y1: number, x2: number, y2: number, w: number) {
+    const { ctx } = this;
+    ctx.strokeStyle = "#6b3f1a";
+    ctx.lineCap = "round";
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+
+  /** Candy gloss: a soft highlight, a crisp dot, and a faint bounce of light along the lower edge. */
+  private shine(x: number, y: number, r: number) {
+    const { ctx } = this;
+    const hx = x - r * 0.38;
+    const hy = y - r * 0.42;
+    const g = ctx.createRadialGradient(hx, hy, 0, hx, hy, r * 0.36);
+    g.addColorStop(0, "rgba(255,255,255,0.95)");
+    g.addColorStop(1, "rgba(255,255,255,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(hx, hy, r * 0.32, r * 0.21, -0.7, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.beginPath();
+    ctx.arc(x - r * 0.1, y - r * 0.62, r * 0.055, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.22)";
+    ctx.lineWidth = r * 0.1;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(x, y + r * 0.05, r * 0.68, Math.PI * 0.22, Math.PI * 0.68);
+    ctx.stroke();
+  }
+
+  /** One fruit per color: 0 orange, 1 blueberry, 2 apple, 3 pear, 4 strawberry, 5 lemon. */
+  private fruitShape(x: number, y: number, r: number, k: number) {
+    const { ctx } = this;
+    const edge = "rgba(0,0,0,0.35)";
+    ctx.lineWidth = Math.max(1, r * 0.07);
+    ctx.strokeStyle = edge;
+    ctx.lineJoin = "round";
+
+    if (k === 0) {
+      // orange
+      const R = r * 0.92;
+      this.fruitFill(x, y, R, "#ffd27a", "#ff9a2e", "#c25a0a");
+      ctx.beginPath();
+      ctx.arc(x, y + r * 0.04, R, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "rgba(160,60,0,0.35)";
+      for (const [dx, dy] of [
+        [-0.35, 0.1],
+        [0.2, 0.3],
+        [0.4, -0.1],
+        [-0.1, 0.55],
+        [0.05, -0.15],
+      ]) {
+        ctx.beginPath();
+        ctx.arc(x + dx * r, y + dy * r, r * 0.04, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      this.stem(x, y - r * 0.82, x, y - r * 0.95, r * 0.12);
+      this.leaf(x, y - r * 0.86, r * 0.62, -0.45);
+      this.shine(x, y, r);
+    } else if (k === 1) {
+      // blueberry
+      const R = r * 0.88;
+      this.fruitFill(x, y, R, "#a9c4ff", "#3d6fe0", "#1b3a94");
+      ctx.beginPath();
+      ctx.arc(x, y + r * 0.05, R, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      // crown
+      ctx.fillStyle = "#13296b";
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const ang = -Math.PI / 2 + (i * Math.PI) / 5;
+        const rad = i % 2 === 0 ? r * 0.26 : r * 0.11;
+        const px = x + Math.cos(ang) * rad;
+        const py = y - r * 0.28 + Math.sin(ang) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      this.shine(x, y + r * 0.1, r);
+    } else if (k === 2) {
+      // apple
+      ctx.beginPath();
+      ctx.moveTo(x, y - r * 0.55);
+      ctx.bezierCurveTo(x + r * 0.35, y - r * 0.92, x + r * 1.0, y - r * 0.55, x + r * 0.92, y + r * 0.15);
+      ctx.bezierCurveTo(x + r * 0.85, y + r * 0.75, x + r * 0.4, y + r * 1.0, x, y + r * 0.84);
+      ctx.bezierCurveTo(x - r * 0.4, y + r * 1.0, x - r * 0.85, y + r * 0.75, x - r * 0.92, y + r * 0.15);
+      ctx.bezierCurveTo(x - r * 1.0, y - r * 0.55, x - r * 0.35, y - r * 0.92, x, y - r * 0.55);
+      ctx.closePath();
+      this.fruitFill(x, y, r, "#ff8a8a", "#e83b3b", "#9e1c1c");
+      ctx.fill();
+      ctx.stroke();
+      this.stem(x, y - r * 0.5, x + r * 0.1, y - r * 0.98, r * 0.13);
+      this.leaf(x + r * 0.08, y - r * 0.8, r * 0.58, -0.55);
+      this.shine(x, y, r);
+    } else if (k === 3) {
+      // pear
+      this.fruitFill(x, y, r, "#d8f59a", "#7fce3d", "#3f8a1f");
+      ctx.beginPath();
+      ctx.moveTo(x - r * 0.38, y - r * 0.55);
+      ctx.bezierCurveTo(x - r * 0.38, y - r * 0.95, x + r * 0.38, y - r * 0.95, x + r * 0.38, y - r * 0.55);
+      ctx.bezierCurveTo(x + r * 0.42, y - r * 0.15, x + r * 0.95, y - r * 0.05, x + r * 0.9, y + r * 0.45);
+      ctx.bezierCurveTo(x + r * 0.85, y + r * 0.95, x - r * 0.85, y + r * 0.95, x - r * 0.9, y + r * 0.45);
+      ctx.bezierCurveTo(x - r * 0.95, y - r * 0.05, x - r * 0.42, y - r * 0.15, x - r * 0.38, y - r * 0.55);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      this.stem(x, y - r * 0.8, x + r * 0.08, y - r * 1.0, r * 0.12);
+      this.leaf(x + r * 0.04, y - r * 0.84, r * 0.5, -0.5);
+      this.shine(x - r * 0.1, y + r * 0.2, r);
+    } else if (k === 4) {
+      // strawberry
+      ctx.beginPath();
+      ctx.moveTo(x - r * 0.88, y - r * 0.4);
+      ctx.bezierCurveTo(x - r * 0.88, y - r * 0.9, x + r * 0.88, y - r * 0.9, x + r * 0.88, y - r * 0.4);
+      ctx.bezierCurveTo(x + r * 0.88, y + r * 0.25, x + r * 0.32, y + r * 0.85, x, y + r * 0.98);
+      ctx.bezierCurveTo(x - r * 0.32, y + r * 0.85, x - r * 0.88, y + r * 0.25, x - r * 0.88, y - r * 0.4);
+      ctx.closePath();
+      this.fruitFill(x, y, r, "#ffa3cf", "#ff4f93", "#b81f68");
+      ctx.fill();
+      ctx.stroke();
+      // seeds
+      ctx.fillStyle = "#ffe07a";
+      for (const [dx, dy] of [
+        [-0.45, -0.2],
+        [0, -0.3],
+        [0.45, -0.2],
+        [-0.25, 0.1],
+        [0.25, 0.1],
+        [-0.55, 0.25],
+        [0.55, 0.25],
+        [0, 0.4],
+        [-0.22, 0.62],
+        [0.22, 0.62],
+      ]) {
+        ctx.beginPath();
+        ctx.ellipse(x + dx * r, y + dy * r, r * 0.05, r * 0.075, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      // leafy cap
+      for (const a of [-2.55, -1.95, -1.2, -0.6]) this.leaf(x, y - r * 0.62, r * 0.6, a);
+      this.shine(x, y - r * 0.05, r);
+    } else {
+      // lemon, tilted
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(-0.5);
+      this.fruitFill(0, 0, r, "#fff2a0", "#ffd23a", "#c99a00");
+      ctx.beginPath();
+      ctx.moveTo(-r * 1.0, 0);
+      ctx.bezierCurveTo(-r * 0.85, -r * 0.82, r * 0.85, -r * 0.82, r * 1.0, 0);
+      ctx.bezierCurveTo(r * 0.85, r * 0.82, -r * 0.85, r * 0.82, -r * 1.0, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#c99a00";
+      ctx.beginPath();
+      ctx.arc(-r * 1.0, 0, r * 0.09, 0, Math.PI * 2);
+      ctx.arc(r * 1.0, 0, r * 0.09, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      this.leaf(x + r * 0.7, y - r * 0.38, r * 0.45, -0.9);
+      this.shine(x, y, r);
+    }
+  }
+
+  /** Fruit delivered into station i's current crate. */
+  private got(i: number) {
+    return (this.s.dl >> (4 * i)) & 15;
+  }
+
+  /** Fruit delivered across every crate, finished ones included. */
+  private gotTotal() {
+    let n = 0;
+    for (let i = 0; i < this.L.stationCell.length; i++) {
+      const finished = Math.min((this.s.sq >> (3 * i)) & 7, this.L.stationColors[i].length);
+      n += finished * CRATE_CAP + this.got(i);
+    }
+    return n;
+  }
+
+  /** The level is over when every crate has been filled and replaced. */
+  private done() {
+    for (let i = 0; i < this.L.stationCell.length; i++) if (activeColor(this.L, this.s, i) >= 0) return false;
+    return true;
+  }
+
+  /**
+   * New fruit appears on the field in batches of at least 10. A batch is added when the field is empty
+   * (a regeneration), and at the start of a level if it has fewer than 10 fruit. Only fruit the crates still
+   * need are added, so every crate ends up exactly full.
+   */
+  private refill(start = false) {
+    const L = this.L;
+    const mask = this.s.mask;
+    const on = popcount(mask);
+    if (start ? on >= MIN_FIELD_FRUIT : on !== 0) return;
+
+    // Fruit each color still needs to arrive: crate space left, minus fruit already on the field.
+    const need: number[] = Array(8).fill(0);
+    for (let i = 0; i < L.stationCell.length; i++) {
+      const k = activeColor(L, this.s, i);
+      if (k >= 0) need[k] += CRATE_CAP - this.got(i);
+    }
+    for (const c of this.s.cars) need[c]--;
+    for (let i = 0; i < L.fruitColor.length; i++) if (mask & (1 << i)) need[L.fruitColor[i]]--;
+    const pool: number[] = [];
+    need.forEach((n, k) => {
+      for (let j = 0; j < n; j++) pool.push(k);
+    });
+    if (!pool.length) return;
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+
+    // Only cells the train can reach over open road, so new fruit is never stuck behind a board.
+    const reach = new Uint8Array(L.cols * L.rows);
+    const queue = [L.start];
+    reach[L.start] = 1;
+    while (queue.length) {
+      const c = queue.pop()!;
+      const x = c % L.cols;
+      const y = (c - x) / L.cols;
+      for (let d = 0; d < 4; d++) {
+        const nx = x + DX[d];
+        const ny = y + DY[d];
+        if (nx < 0 || ny < 0 || nx >= L.cols || ny >= L.rows) continue;
+        const n = ny * L.cols + nx;
+        if (reach[n] || L.wall[n] || L.board[n]) continue;
+        reach[n] = 1;
+        queue.push(n);
+      }
+    }
+
+    const occupied = new Set<number>([this.s.head, ...this.s.body]);
+    const free: number[] = [];
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      if (!reach[c] || L.wall[c] || L.board[c] || L.gateAt[c] >= 0 || L.bridge[c] >= 0 || occupied.has(c)) continue;
+      if (isStop(L, this.s, c)) continue; // keep the dots clear
+      if (L.fruitIdx[c] >= 0 && (mask & (1 << L.fruitIdx[c]))) continue;
+      free.push(c);
+    }
+    for (let i = free.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [free[i], free[j]] = [free[j], free[i]];
+    }
+
+    // A batch is 10 to 14 fruit (topped up to 10 at the start).
+    const batch = Math.min(pool.length, free.length, Math.max(MIN_FIELD_FRUIT - on, MIN_FIELD_FRUIT + Math.floor(Math.random() * 5)));
+    if (batch <= 0) return;
+
+    if (!start) {
+      // Empty field: start the fruit list over.
+      L.fruitIdx.fill(-1);
+      L.fruitColor.length = 0;
+    }
+    let newMask = start ? mask : 0;
+    for (let i = 0; i < batch; i++) {
+      const idx = L.fruitColor.length;
+      if (idx >= 31) break;
+      L.fruitColor.push(pool[i]);
+      L.fruitIdx[free[i]] = idx;
+      newMask |= 1 << idx;
+      if (!start) this.burst(free[i], [PALETTE[pool[i]].fill, "#fff"], 6);
+    }
+    this.s = { ...this.s, mask: newMask };
+    this.tone(880, 0.1, "triangle", 0.04, 1180);
+  }
+
+  /** An open-top crate holding up to 9 fruit. Every fruit dropped in is drawn inside it. */
+  /** The next colors this station will show after the current one, up to two. */
+  private upcomingColors(station: number): number[] {
+    const idx = (this.s.sq >> (3 * station)) & 7;
+    return this.L.stationColors[station].slice(idx + 1, idx + 3);
+  }
+
+  /**
+   * Crates stacked under the one on top: wooden slabs peeking out below it, each with the color
+   * stripe of the crate waiting in that layer. The deepest layer is drawn first.
+   */
+  private drawCrateStack(cell: number, colors: number[]) {
+    const { ctx, cs } = this;
+    const p = this.center(cell);
+    const s = cs * 1.06;
+    const x = p.x - s / 2;
+    const y = p.y - s * 0.5;
+    const off = cs * 0.26; // how far each crate in the stack sits below the one above it
+    const wood = "#c98a45";
+    const woodDark = "#4a2a10";
+    // one shadow under the whole stack
+    ctx.fillStyle = "rgba(0,40,0,0.35)";
+    ctx.beginPath();
+    ctx.ellipse(p.x, y + colors.length * off + s * 0.97, s * 0.52, s * 0.14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    for (let j = colors.length; j >= 1; j--) {
+      const top = y + j * off;
+      ctx.fillStyle = wood;
+      ctx.beginPath();
+      ctx.roundRect(x, top, s, s * 0.92, s * 0.12);
+      ctx.fill();
+      ctx.strokeStyle = woodDark;
+      ctx.lineWidth = Math.max(2, cs * 0.05);
+      ctx.stroke();
+      // color stripe of the crate in this layer, on the part that shows below the crate above it
+      ctx.fillStyle = PALETTE[colors[j - 1]].fill;
+      ctx.beginPath();
+      ctx.roundRect(x + s * 0.04, top + s * 0.92 - cs * 0.1, s * 0.92, cs * 0.06, cs * 0.02);
+      ctx.fill();
+    }
+  }
+
+  private drawCrate(cell: number, k: number, count: number, scale = 1, alpha = 1, shadow = true) {
+    const { ctx, cs } = this;
+    const p = this.center(cell);
+    if (scale <= 0 || alpha <= 0) return;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(p.x, p.y);
+    ctx.scale(scale, scale);
+    const wobble = this.crateShake.get(cell) ?? 0;
+    if (wobble > 0) {
+      const u = wobble / 0.4;
+      ctx.translate(Math.sin(u * 24) * cs * 0.09 * u, Math.cos(u * 18) * cs * 0.04 * u);
+    }
+    ctx.translate(-p.x, -p.y);
+    const col = PALETTE[k];
+    const s = cs * 1.06;
+    const x = p.x - s / 2;
+    const y = p.y - s * 0.5;
+    const wood = "#c98a45";
+    const woodDark = "#4a2a10";
+    // soft shadow on the grass (a stack draws its own shadow underneath)
+    if (shadow) {
+      ctx.fillStyle = "rgba(0,40,0,0.35)";
+      ctx.beginPath();
+      ctx.ellipse(p.x, y + s * 0.97, s * 0.52, s * 0.14, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // back of the crate with an open top: wooden rim around a dark inside
+    ctx.fillStyle = wood;
+    ctx.beginPath();
+    ctx.roundRect(x, y, s, s * 0.92, s * 0.12);
+    ctx.fill();
+    ctx.strokeStyle = woodDark;
+    ctx.lineWidth = Math.max(2, cs * 0.05);
+    ctx.stroke();
+    ctx.fillStyle = "#3a210c";
+    ctx.beginPath();
+    ctx.roundRect(x + s * 0.06, y + s * 0.05, s * 0.88, s * 0.6, s * 0.08);
+    ctx.fill();
+    // fruit piled in the open top, same look as on the field. They fill from the front row first.
+    const r = s * 0.155;
+    for (let row = 0; row < 3; row++) {
+      for (let c = 0; c < 3; c++) {
+        if ((2 - row) * 3 + c >= count) continue;
+        const fx = p.x + (c - 1) * s * 0.3;
+        const hop = wobble > 0 ? Math.sin((1 - wobble / 0.4) * Math.PI) * s * (0.05 + (2 - row) * 0.035) : 0;
+        const fy = y + s * (0.2 + row * 0.13) - hop;
+        this.fruitBall(fx, fy, r * (1 + hop / s), k, false);
+      }
+    }
+    // front panel of the crate, covering the bottom of the fruit
+    ctx.fillStyle = wood;
+    ctx.beginPath();
+    ctx.roundRect(x, y + s * 0.52, s, s * 0.4, [s * 0.04, s * 0.04, s * 0.12, s * 0.12]);
+    ctx.fill();
+    ctx.strokeStyle = woodDark;
+    ctx.lineWidth = Math.max(2, cs * 0.05);
+    ctx.stroke();
+    // plank line and the crate's color stripe along the top edge of the panel
+    ctx.strokeStyle = "rgba(74,42,16,0.4)";
+    ctx.lineWidth = Math.max(1, cs * 0.03);
+    ctx.beginPath();
+    ctx.moveTo(x + s * 0.06, y + s * 0.78);
+    ctx.lineTo(x + s * 0.94, y + s * 0.78);
+    ctx.stroke();
+    ctx.fillStyle = col.fill;
+    ctx.beginPath();
+    ctx.roundRect(x, y + s * 0.52, s, s * 0.1, [s * 0.04, s * 0.04, 0, 0]);
+    ctx.fill();
+    ctx.strokeStyle = col.dark;
+    ctx.lineWidth = Math.max(1.5, cs * 0.035);
+    ctx.stroke();
+    // how many fruit are inside, out of 9
+    ctx.font = `800 ${Math.round(s * 0.2)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.lineWidth = Math.max(2, s * 0.05);
+    ctx.strokeStyle = woodDark;
+    ctx.fillStyle = "#fff";
+    ctx.strokeText(`${count}/${CRATE_CAP}`, p.x, y + s * 0.77);
+    ctx.fillText(`${count}/${CRATE_CAP}`, p.x, y + s * 0.77);
+    ctx.restore();
+  }
+
+  /** Is part i of the train passing UNDER a bridge deck right now? */
+  private isUnder(cur: number[], i: number): boolean {
+    const cell = cur[i];
+    const over = this.L.bridge[cell];
+    if (over < 0) return false;
+    const cols = this.L.cols;
+    const prev = this.prevPath[Math.min(i, this.prevPath.length - 1)];
+    const sameRow = (a: number, b: number) => Math.floor(a / cols) === Math.floor(b / cols);
+    let axis: number;
+    if (prev !== cell) axis = sameRow(prev, cell) ? 0 : 1;
+    else if (i > 0) axis = sameRow(cur[i - 1], cell) ? 0 : 1;
+    else axis = this.dir % 2 === 1 ? 0 : 1;
+    return axis !== over;
+  }
+
+  /** Draws the parts of the train that are under a bridge (pass "under") or everything else (pass "over"). */
+  private drawTrain(pass: "under" | "over") {
+    const { ctx, cs } = this;
+    const cur = this.path(this.s);
+    const L = cur.length;
+    // While sliding, blend from the previous cell to the current one. At rest the train is exactly on its cells,
+    // so a stop on a dot draws the head on the dot rather than one cell back.
+    let f = 1;
+    if (this.sliding) {
+      f = clamp(this.acc / this.moveDur, 0, 1);
+      // Slowing into a stop: ease out so the head decelerates onto the dot.
+      if (this.moveEase) f = 1 - (1 - f) * (1 - f);
+    }
+    const vis: { x: number; y: number }[] = [];
+    for (let i = 0; i < L; i++) {
+      const to = this.center(cur[i]);
+      const oldCell = this.prevPath[Math.min(i, this.prevPath.length - 1)];
+      const from = this.center(oldCell);
+      vis.push({ x: from.x + (to.x - from.x) * f, y: from.y + (to.y - from.y) * f });
+    }
+    this.headPos = vis[0];
+    const crashing = this.phase === "crashing" || this.phase === "crashed";
+    const under = cur.map((_, i) => this.isUnder(cur, i));
+    const drawing = pass === "under";
+
+    // The body is a ribbon that tapers from the neck to the tail. Each link is drawn on its own so the width
+    // can change along the train; round caps hide the joins. A link goes under a bridge if either end does.
+    const n = L - 1;
+    // Constant width: the body is as wide as a fruit on the field, so the snake reads as a row of the same fruit.
+    const width = (_i: number) => cs * FRUIT_RADIUS * 2;
+    const links: number[] = [];
+    for (let i = 1; i < L; i++) if ((under[i - 1] || under[i]) === drawing) links.push(i);
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    // outline
+    ctx.strokeStyle = "#2a1260";
+    for (const i of links) {
+      ctx.lineWidth = width(i) + cs * 0.08;
+      ctx.beginPath();
+      ctx.moveTo(vis[i - 1].x, vis[i - 1].y);
+      ctx.lineTo(vis[i].x, vis[i].y);
+      ctx.stroke();
+    }
+    // body, a little darker toward the tail
+    for (const i of links) {
+      const shade = n > 1 ? (i - 1) / (n - 1) : 0;
+      ctx.strokeStyle = `rgb(${Math.round(150 - 40 * shade)}, ${Math.round(88 - 30 * shade)}, ${Math.round(236 - 40 * shade)})`;
+      ctx.lineWidth = width(i);
+      ctx.beginPath();
+      ctx.moveTo(vis[i - 1].x, vis[i - 1].y);
+      ctx.lineTo(vis[i].x, vis[i].y);
+      ctx.stroke();
+    }
+    // light stripe along the back, shifted up so the body looks round
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    for (const i of links) {
+      ctx.lineWidth = width(i) * 0.3;
+      const o = -width(i) * 0.14;
+      ctx.beginPath();
+      ctx.moveTo(vis[i - 1].x, vis[i - 1].y + o);
+      ctx.lineTo(vis[i].x, vis[i].y + o);
+      ctx.stroke();
+    }
+    // scale pattern: a diamond on the back of every link
+    ctx.fillStyle = "rgba(42,18,96,0.35)";
+    for (const i of links) {
+      const mx = (vis[i - 1].x + vis[i].x) / 2;
+      const my = (vis[i - 1].y + vis[i].y) / 2;
+      const r = width(i) * 0.26;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - r);
+      ctx.lineTo(mx + r, my);
+      ctx.lineTo(mx, my + r);
+      ctx.lineTo(mx - r, my);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // the tail ends in a small point
+    if (n >= 1 && under[L - 1] === drawing) {
+      const a = vis[L - 2 >= 0 ? L - 2 : 0];
+      const b = vis[L - 1];
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const tx = b.x + ((b.x - a.x) / len) * cs * 0.16;
+      const ty = b.y + ((b.y - a.y) / len) * cs * 0.16;
+      ctx.strokeStyle = "#2a1260";
+      ctx.lineWidth = cs * 0.1;
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+      ctx.strokeStyle = "#6a3ac0";
+      ctx.lineWidth = cs * 0.05;
+      ctx.beginPath();
+      ctx.moveTo(b.x, b.y);
+      ctx.lineTo(tx, ty);
+      ctx.stroke();
+    }
+
+    const cars = this.s.cars;
+    // Each car is a fruit the snake has swallowed, riding on its back. Tail first, so cars nearer the head draw on top.
+    for (let i = L - 1; i >= 1; i--) {
+      if (under[i] !== drawing) continue;
+      this.fruitBall(vis[i].x, vis[i].y, cs * FRUIT_RADIUS, cars[i - 1], true);
+    }
+
+    if (under[0] !== drawing) return;
+    const hv = vis[0];
+    const fx = DX[this.dir];
+    const fy = DY[this.dir];
+    const px = -fy;
+    const py = fx;
+
+    // A forked tongue flicks out in front of the head while the snake is alive.
+    if (!crashing) {
+      const flick = (Math.sin(this.t * 9) + 1) / 2;
+      const tl = cs * (0.12 + 0.2 * flick);
+      const bx = hv.x + fx * cs * 0.5;
+      const by = hv.y + fy * cs * 0.5;
+      ctx.strokeStyle = "#ff3d6e";
+      ctx.lineWidth = Math.max(1.5, cs * 0.05);
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx + fx * tl, by + fy * tl);
+      ctx.moveTo(bx + fx * tl, by + fy * tl);
+      ctx.lineTo(bx + fx * (tl + cs * 0.08) + px * cs * 0.07, by + fy * (tl + cs * 0.08) + py * cs * 0.07);
+      ctx.moveTo(bx + fx * tl, by + fy * tl);
+      ctx.lineTo(bx + fx * (tl + cs * 0.08) - px * cs * 0.07, by + fy * (tl + cs * 0.08) - py * cs * 0.07);
+      ctx.stroke();
+    }
+
+    // The head is an oval pointing the way the snake is heading, wider at the back and narrower at the snout.
+    ctx.save();
+    ctx.translate(hv.x, hv.y);
+    ctx.rotate(Math.atan2(fy, fx));
+    // Squash the head across the snake so it is the same width as the body. Length is unchanged.
+    ctx.scale(1, (cs * FRUIT_RADIUS * 2) / (cs * 0.96));
+    const headPath = (grow: number) => {
+      ctx.beginPath();
+      ctx.moveTo(cs * (0.52 + grow), 0);
+      ctx.bezierCurveTo(cs * (0.52 + grow), -cs * (0.3 + grow), cs * (0.2 + grow), -cs * (0.5 + grow), -cs * (0.12 + grow), -cs * (0.48 + grow));
+      ctx.bezierCurveTo(-cs * (0.5 + grow), -cs * (0.44 + grow), -cs * (0.5 + grow), cs * (0.44 + grow), -cs * (0.12 + grow), cs * (0.48 + grow));
+      ctx.bezierCurveTo(cs * (0.2 + grow), cs * (0.5 + grow), cs * (0.52 + grow), cs * (0.3 + grow), cs * (0.52 + grow), 0);
+      ctx.closePath();
+    };
+    ctx.fillStyle = "#ffffff";
+    headPath(0.07);
+    ctx.fill();
+    ctx.fillStyle = "#2a1260";
+    headPath(0.03);
+    ctx.fill();
+    ctx.fillStyle = crashing ? "#ff8fa0" : "#9b5cf5";
+    headPath(0);
+    ctx.fill();
+    // highlight on the top of the head, and a pale snout
+    ctx.fillStyle = "rgba(255,255,255,0.22)";
+    ctx.beginPath();
+    ctx.ellipse(cs * 0.02, -cs * 0.2, cs * 0.28, cs * 0.1, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = crashing ? "#ffd0d8" : "#c7a4ff";
+    ctx.beginPath();
+    ctx.ellipse(cs * 0.34, 0, cs * 0.16, cs * 0.14, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // nostrils
+    ctx.fillStyle = "#2a1260";
+    for (const sd of [-1, 1]) {
+      ctx.beginPath();
+      ctx.arc(cs * 0.43, sd * cs * 0.06, cs * 0.025, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // eyes
+    for (const sd of [-1, 1]) {
+      const ex = cs * 0.1;
+      const ey = sd * cs * 0.24;
+      if (crashing) {
+        ctx.strokeStyle = "#3a1020";
+        ctx.lineWidth = Math.max(1.5, cs * 0.05);
+        ctx.beginPath();
+        ctx.moveTo(ex - cs * 0.07, ey - cs * 0.07);
+        ctx.lineTo(ex + cs * 0.07, ey + cs * 0.07);
+        ctx.moveTo(ex + cs * 0.07, ey - cs * 0.07);
+        ctx.lineTo(ex - cs * 0.07, ey + cs * 0.07);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = "#fff";
+        ctx.beginPath();
+        ctx.ellipse(ex, ey, cs * 0.12, cs * 0.13, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#2a1260";
+        ctx.lineWidth = Math.max(1, cs * 0.025);
+        ctx.stroke();
+        ctx.fillStyle = "#1d1030";
+        ctx.beginPath();
+        ctx.ellipse(ex + cs * 0.04, ey, cs * 0.06, cs * 0.075, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#fff";
+        ctx.beginPath();
+        ctx.arc(ex + cs * 0.055, ey - cs * 0.025, cs * 0.02, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  /** The magnet's reach, a pulsing ring around the head, and the fruit flying into its crates. */
+  private drawMagnet() {
+    const { ctx, cs } = this;
+    for (const f of this.flying) {
+      const a = this.center(f.from);
+      const b = this.center(f.to);
+      const u = clamp(f.t / 0.5, 0, 1);
+      const e = u * u * (3 - 2 * u);
+      const x = a.x + (b.x - a.x) * e;
+      const y = a.y + (b.y - a.y) * e - Math.sin(Math.PI * u) * cs * 1.1;
+      this.fruitBall(x, y, cs * FRUIT_RADIUS * (1 - 0.45 * e), f.k, false);
+    }
+    if (this.magnetT <= 0 || this.phase === "menu") return;
+    const { x, y } = this.headPos;
+    const R = cs * MAGNET_RADIUS;
+    const pulse = 1 + Math.sin(this.t * 6) * 0.025;
+    // fades out and blinks over the last second, so the player sees it is about to end
+    const fade = this.magnetT < 1 ? 0.45 + 0.55 * Math.abs(Math.sin(this.t * 14)) : 1;
+    ctx.save();
+    ctx.globalAlpha = fade;
+    const g = ctx.createRadialGradient(x, y, R * 0.2, x, y, R * pulse);
+    g.addColorStop(0, "rgba(255,90,90,0)");
+    g.addColorStop(0.85, "rgba(255,90,140,0.14)");
+    g.addColorStop(1, "rgba(255,90,140,0.32)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, R * pulse, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.setLineDash([cs * 0.35, cs * 0.25]);
+    ctx.lineDashOffset = -this.t * cs * 1.2;
+    ctx.lineWidth = Math.max(2, cs * 0.07);
+    ctx.strokeStyle = "rgba(255,255,255,0.9)";
+    ctx.beginPath();
+    ctx.arc(x, y, R * pulse, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = `${Math.round(cs * 0.55)}px system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("🧲", x, y - cs * 0.78);
+    ctx.restore();
+  }
+
+  private render() {
+    const { ctx, W, H, cs } = this;
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.save();
+    if (this.shake > 0) {
+      const m = this.shake * 12;
+      ctx.translate(rand(-m, m), rand(-m, m));
+    }
+
+    this.drawGrass();
+    this.drawRoads();
+    this.drawDots();
+    this.drawGates();
+    this.drawBoards();
+
+    const { cols, rows, fruitIdx } = this.L;
+    for (let c = 0; c < cols * rows; c++) {
+      const fi = fruitIdx[c];
+      if (fi < 0 || !(this.s.mask & (1 << fi))) continue;
+      const p = this.center(c);
+      const bob = Math.sin(this.t * 4 + c) * cs * 0.03;
+      this.fruitBall(p.x, p.y + bob, cs * FRUIT_RADIUS, this.L.fruitColor[fi], true);
+    }
+    // One crate per station, showing the color it is on now. A finished station is left as bare grass.
+    for (let i = 0; i < this.L.stationCell.length; i++) {
+      const k = activeColor(this.L, this.s, i);
+      const a = this.appear[i] ?? 9;
+      if (k < 0 || a < 0) continue;
+      const pop = a >= 0.35 ? 1 : 1 + Math.sin((a / 0.35) * Math.PI) * 0.18; // little bounce when it appears
+      // Crates waiting under this one in the station's queue show as slabs peeking out below it.
+      const up = this.upcomingColors(i);
+      const stacked = a >= 0.35 && up.length > 0;
+      if (stacked) this.drawCrateStack(this.L.stationCell[i], up);
+      this.drawCrate(this.L.stationCell[i], k, this.got(i), a >= 0.35 ? 1 : (a / 0.35) * pop, 1, !stacked);
+    }
+    for (const c of this.leaving) {
+      const u = c.t / 0.7;
+      this.drawCrate(c.cell, c.k, c.count, 1 + u * 0.25 - u * u * 0.9, 1 - u);
+    }
+
+    // Parts of the train under a bridge are drawn first, then the deck covers them, then everything else.
+    this.clipUnderBridges(() => this.drawTrain("under"));
+    this.drawBridgeDecks();
+    this.drawTrain("over");
+    this.drawMagnet();
+
+    for (const p of this.particles) {
+      const a = 1 - p.life / p.max;
+      if (p.text) {
+        ctx.save();
+        ctx.globalAlpha = a;
+        ctx.font = `900 ${cs * 0.5}px ${FONT}`;
+        ctx.textAlign = "center";
+        ctx.lineWidth = 4;
+        ctx.strokeStyle = "rgba(20,20,40,0.7)";
+        ctx.strokeText(p.text, p.x, p.y);
+        ctx.fillStyle = "#fff";
+        ctx.fillText(p.text, p.x, p.y);
+        ctx.restore();
+      } else {
+        ctx.globalAlpha = a;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size * a + 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+    }
+    ctx.restore();
+    if (this.phase !== "menu") this.drawHud();
+    void W;
+    void H;
+  }
+
+  private drawHud() {
+    const { ctx, W, H } = this;
+    const n = this.n;
+    const bannerW = Math.min(W * 0.5, 200);
+    const bx = W / 2 - bannerW / 2;
+    const by = 14 + this.safeTop;
+
+    ctx.save();
+    ctx.fillStyle = "#c9a13a";
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bannerW, 30, 8);
+    ctx.fill();
+    ctx.fillStyle = "#ffe27a";
+    ctx.beginPath();
+    ctx.roundRect(bx + 3, by + 3, bannerW - 6, 24, 6);
+    ctx.fill();
+    ctx.fillStyle = "#a6571c";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `900 ${clamp(W * 0.04, 13, 18)}px ${FONT}`;
+    ctx.fillText(`Level ${n}`, W / 2, by + 15);
+
+    const barY = by + 42;
+    const barX = W * 0.14;
+    const barW = W * 0.72;
+    ctx.fillStyle = "#6b4a1a";
+    ctx.beginPath();
+    ctx.roundRect(barX, barY, barW, 12, 6);
+    ctx.fill();
+    const prog = this.total ? this.gotTotal() / this.total : 0;
+    if (prog > 0) {
+      ctx.fillStyle = "#ffb020";
+      ctx.beginPath();
+      ctx.roundRect(barX, barY, Math.max(12, barW * prog), 12, 6);
+      ctx.fill();
+    }
+    ctx.fillStyle = "#8e4fe8";
+    ctx.beginPath();
+    ctx.roundRect(barX - 22, barY - 8, 26, 28, 8);
+    ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath();
+    ctx.arc(barX - 13, barY + 4, 3, 0, Math.PI * 2);
+    ctx.arc(barX - 5, barY + 4, 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#ffd23a";
+    ctx.font = `900 ${clamp(W * 0.06, 20, 28)}px ${FONT}`;
+    ctx.fillText("★", barX + barW + 16, barY + 6);
+
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#fff";
+    ctx.font = `800 ${clamp(W * 0.035, 12, 16)}px ${FONT}`;
+    ctx.fillText(`🧺 ${this.delivered} delivered`, 14, H - 22);
+    ctx.textAlign = "right";
+    ctx.fillText(`🍎 ${this.remaining()} left`, W - 14, H - 22);
+    ctx.restore();
+
+    if (this.phase === "playing" && this.banner > 0) {
+      ctx.save();
+      ctx.globalAlpha = clamp(this.banner / 0.6, 0, 1);
+      ctx.textAlign = "center";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "rgba(20,20,40,0.7)";
+      ctx.fillStyle = "#fff";
+      ctx.lineWidth = 8;
+      ctx.font = `900 ${clamp(W * 0.1, 30, 52)}px ${FONT}`;
+      ctx.strokeText(`Level ${n}`, W / 2, H * 0.5);
+      ctx.fillText(`Level ${n}`, W / 2, H * 0.5);
+      ctx.lineWidth = 5;
+      ctx.font = `700 ${clamp(W * 0.04, 13, 17)}px ${FONT}`;
+      ctx.strokeText("Match each fruit to its crate color", W / 2, H * 0.5 + 40);
+      ctx.fillText("Match each fruit to its crate color", W / 2, H * 0.5 + 40);
+      ctx.restore();
+    }
+  }
+}

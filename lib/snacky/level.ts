@@ -1,0 +1,400 @@
+// Snacky Dash rules as pure functions. No DOM, so the level generator can run in Node.
+//
+// Rules:
+// - A swipe slides the head one cell at a time until something stops it: a wall, the board edge,
+//   a closed gate, a crate, or a dot. Dots sit on junctions so the player can pick a new route there.
+// - A level has 2 or 3 crate stations on the grass beside the road. Each station shows one color at a time.
+//   A train that stops on a road cell beside a crate unloads every car of its color, from any side.
+//   Once that color is completely
+//   delivered, the crate is replaced by the station's next color (or the station empties).
+// - Running into the train's own body is a crash. A swipe that would do that is not a legal move.
+//   Exception: on a bridge, travel along the deck goes over and travel across it goes under.
+//   Only two parts of the train on the same level collide.
+// - Gates are one-way. A gate lets the train through only in its open direction. Passing through flips it.
+// - Fruit is picked up on the way and joins the END of the train.
+// - Win: no fruit on the board and an empty train.
+
+export const DX = [0, 1, 0, -1];
+export const DY = [-1, 0, 1, 0];
+export const OPP = [2, 3, 0, 1];
+
+export interface LevelData {
+  cols: number;
+  rows: number;
+  /** One string per row. '#' is grass (a wall), anything else is road. */
+  grid: string[];
+  start: [number, number];
+  /** [x, y, colorIndex] */
+  fruit: [number, number, number][];
+  /** Crate stations: [x, y, colors in the order the station shows them]. */
+  crates: [number, number, number[]][];
+  /**
+   * [x, y, overAxis] crossings. Travel along overAxis (0 = east/west, 1 = north/south) goes over the deck.
+   * Travel along the other axis goes under it. Only two parts on the same level collide.
+   */
+  bridges?: [number, number, number][];
+  /** [x, y, openDir] where openDir is 0 N, 1 E, 2 S, 3 W. */
+  gates?: [number, number, number][];
+  /** [x, y] road cells blocked by boards. Coins remove a board. The solver treats them as walls. */
+  boards?: [number, number][];
+  /** Fewest swipes that solve it, without coins. */
+  par: number;
+}
+
+export interface Level {
+  cols: number;
+  rows: number;
+  wall: Uint8Array;
+  fruitIdx: Int16Array; // cell -> fruit index, or -1
+  fruitColor: number[]; // fruit index -> color
+  crateAt: Int8Array; // cell -> station index, or -1
+  stationCell: number[]; // station index -> cell
+  stationColors: number[][]; // station index -> colors, shown one after another
+  bridge: Int8Array; // cell -> over axis (0 east/west, 1 north/south), or -1
+  gateAt: Int8Array; // cell -> gate index, or -1
+  gateDir: number[]; // gate index -> open direction at the start
+  board: Uint8Array; // 1 = road cell blocked by boards
+  dot: Uint8Array; // 1 = junction where a slide stops
+  /** Fruit a crate of each color takes before it is full and replaced. Defaults to the level's fruit of that color. */
+  capacity: number[];
+  start: number;
+  par: number;
+}
+
+export interface State {
+  head: number;
+  /** body[i] is the cell of car i. body.length === cars.length. body[0] sits right behind the head. */
+  body: number[];
+  cars: number[];
+  /** Bit i set = fruit i is still on the board. */
+  mask: number;
+  /** Bit i set = gate i has flipped an odd number of times. */
+  gf: number;
+  /** Station progress: 3 bits per station, the index of the color it currently shows. */
+  sq: number;
+  /** Fruit delivered into each station's current crate: 4 bits per station. */
+  dl: number;
+}
+
+/** Junctions (three or more open neighbours) get a dot, except bridges. Call again after a board is removed. */
+export function computeDots(L: Level) {
+  const { cols, rows, wall, board, bridge, dot } = L;
+  const open = (x: number, y: number) => x >= 0 && y >= 0 && x < cols && y < rows && !wall[y * cols + x] && !board[y * cols + x];
+  dot.fill(0);
+  // Crossings with three or more exits are stops, except bridges: a train goes over or under a bridge without stopping.
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < cols; x++) {
+      const c = y * cols + x;
+      if (wall[c] || board[c] || bridge[c] >= 0) continue;
+      let k = 0;
+      for (let d = 0; d < 4; d++) if (open(x + DX[d], y + DY[d])) k++;
+      if (k >= 3) dot[c] = 1;
+    }
+  }
+}
+
+/** Fruit one crate holds. A crate is replaced once it has this many. */
+export const CRATE_FILL = 9;
+
+export function parseLevel(d: LevelData): Level {
+  const { cols, rows } = d;
+  const n = cols * rows;
+  const wall = new Uint8Array(n);
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) wall[y * cols + x] = d.grid[y][x] === "#" ? 1 : 0;
+  const fruitIdx = new Int16Array(n).fill(-1);
+  const fruitColor: number[] = [];
+  d.fruit.forEach(([x, y, k], i) => {
+    fruitIdx[y * cols + x] = i;
+    fruitColor.push(k);
+  });
+  const crateAt = new Int8Array(n).fill(-1);
+  const stationCell: number[] = [];
+  const stationColors: number[][] = [];
+  d.crates.forEach(([x, y, colors], i) => {
+    crateAt[y * cols + x] = i;
+    stationCell.push(y * cols + x);
+    stationColors.push(colors);
+  });
+  const bridge = new Int8Array(n).fill(-1);
+  // Every bridge deck runs north-south. A train going north or south rides over it; east or west, it passes under.
+  for (const [x, y] of d.bridges ?? []) bridge[y * cols + x] = 1;
+  const gateAt = new Int8Array(n).fill(-1);
+  const gateDir: number[] = [];
+  (d.gates ?? []).forEach(([x, y, dir], i) => {
+    gateAt[y * cols + x] = i;
+    gateDir.push(dir);
+  });
+  const board = new Uint8Array(n);
+  for (const [x, y] of d.boards ?? []) board[y * cols + x] = 1;
+  const capacity: number[] = Array(8).fill(0);
+  for (const k of fruitColor) capacity[k]++;
+  const L: Level = {
+    cols,
+    rows,
+    wall,
+    fruitIdx,
+    fruitColor,
+    crateAt,
+    stationCell,
+    stationColors,
+    bridge,
+    gateAt,
+    gateDir,
+    board,
+    dot: new Uint8Array(n),
+    capacity,
+    start: d.start[1] * cols + d.start[0],
+    par: d.par,
+  };
+  computeDots(L);
+  return L;
+}
+
+export function initialState(L: Level): State {
+  return { head: L.start, body: [], cars: [], mask: (1 << L.fruitColor.length) - 1, gf: 0, sq: 0, dl: 0 };
+}
+
+export function isWon(s: State) {
+  return s.mask === 0 && s.cars.length === 0;
+}
+
+/** The color a station shows right now, or -1 when it has finished all of its colors. */
+export function activeColor(L: Level, s: State, station: number) {
+  const idx = (s.sq >> (3 * station)) & 7;
+  const colors = L.stationColors[station];
+  return idx < colors.length ? colors[idx] : -1;
+}
+
+export interface StepResult {
+  state: State;
+  /** The head changed cells this step. False when it was stopped by a crate. */
+  moved: boolean;
+  /** The slide ends after this step (crate, dot, or the level is won). */
+  stop: boolean;
+  /** Color eaten this step, or -1. */
+  ate: number;
+  /** Cars unloaded this step. */
+  delivered: number;
+  /** Color of the crate that stopped the head, or -1. */
+  crate: number;
+  /** Cell of that crate, or -1. */
+  crateCell: number;
+  /** The crate was completed and replaced by the station's next color. */
+  replaced: boolean;
+}
+
+/** 'wall' = the slide must stop here (also a gate that is closed to this direction). 'body' = a crash. */
+export type Move = StepResult | "wall" | "body";
+
+/** Station index of a crate (still in play) on a side of this road cell, or -1. */
+export function crateBeside(L: Level, s: State, cell: number): number {
+  const { cols, rows } = L;
+  const cx = cell % cols;
+  const cy = Math.floor(cell / cols);
+  for (let d = 0; d < 4; d++) {
+    const x = cx + DX[d];
+    const y = cy + DY[d];
+    if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+    const station = L.crateAt[y * cols + x];
+    if (station >= 0 && activeColor(L, s, station) >= 0) return station;
+  }
+  return -1;
+}
+
+/**
+ * Where a slide stops: on every junction, and on the road cell beside each crate that is still in play.
+ * The game draws a dot on each of these cells, so a stop only ever happens exactly on a dot.
+ */
+export function isStop(L: Level, s: State, cell: number) {
+  if (L.wall[cell] || L.board[cell]) return false;
+  return L.dot[cell] === 1 || crateBeside(L, s, cell) >= 0;
+}
+
+interface Dock {
+  state: State;
+  crate: number;
+  crateCell: number;
+  delivered: number;
+  replaced: boolean;
+}
+
+/**
+ * A crate unloads when the train stops on a road cell beside it, from any side. Every car of the
+ * crate's active color is unloaded. A train with no matching cars simply drives past.
+ */
+function dockBeside(L: Level, s: State, cell: number): Dock | null {
+  const { cols, rows } = L;
+  const cx = cell % cols;
+  const cy = Math.floor(cell / cols);
+  for (let d = 0; d < 4; d++) {
+    const x = cx + DX[d];
+    const y = cy + DY[d];
+    if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+    const crate = y * cols + x;
+    const station = L.crateAt[crate];
+    if (station < 0) continue;
+    const color = activeColor(L, s, station);
+    if (color < 0 || !s.cars.includes(color)) continue;
+    // Unloaded cars are removed on the spot. The cars behind them move up to close the gap, so the train
+    // stays one connected trail and simply gets shorter at the tail.
+    const delivered = s.cars.filter((c) => c === color).length;
+    const cars = s.cars.filter((c) => c !== color);
+    const body = s.body.slice(0, cars.length);
+    // Count is kept per station, so a color can appear in several crates (even the same station's queue).
+    const shift = 4 * station;
+    const cnt = Math.min(15, ((s.dl >> shift) & 15) + delivered);
+    // The crate is replaced once it is full, and the next crate in the station's queue starts from 0.
+    const replaced = cnt >= CRATE_FILL;
+    let sq = s.sq;
+    if (replaced) sq += 1 << (3 * station);
+    const dl = (s.dl & ~(15 << shift)) | ((replaced ? 0 : cnt) << shift);
+    return {
+      state: { head: s.head, body, cars, mask: s.mask, gf: s.gf, sq, dl },
+      crate: color,
+      crateCell: crate,
+      delivered,
+      replaced,
+    };
+  }
+  return null;
+}
+
+/** One cell of movement in direction d. */
+export function stepOnce(L: Level, s: State, d: number): Move {
+  const { cols, rows } = L;
+  const x = (s.head % cols) + DX[d];
+  const y = Math.floor(s.head / cols) + DY[d];
+  if (x < 0 || y < 0 || x >= cols || y >= rows) return "wall";
+  const next = y * cols + x;
+
+  // Crates sit on wall cells, so the head never enters one. See dockBeside for how they unload.
+  if (L.wall[next] || L.board[next]) return "wall";
+
+  // The train can't turn back onto the cell it just came from. The swipe is ignored, not a crash.
+  if (s.body.length > 0 && s.body[0] === next) return "wall";
+
+  // Gate: only passes in its open direction.
+  let gf = s.gf;
+  const g = L.gateAt[next];
+  if (g >= 0) {
+    const open = (L.gateDir[g] + ((s.gf >> g) & 1) * 2) % 4;
+    if (d !== open) return "wall";
+    gf ^= 1 << g;
+  }
+
+  const fi = L.fruitIdx[next];
+  const grow = fi >= 0 && (s.mask & (1 << fi)) !== 0;
+  const n = s.body.length;
+  const dAxis = d % 2 === 1 ? 0 : 1; // 0 = east/west, 1 = north/south
+  for (let i = 0; i < n; i++) {
+    // The tail cell empties this step unless we are growing.
+    if (s.body[i] !== next || (i === n - 1 && !grow)) continue;
+    if (L.bridge[next] < 0) return "body";
+    // On a bridge, only a part travelling the same way (same level) is a collision.
+    const prev = i === 0 ? s.head : s.body[i - 1];
+    const segAxis = Math.floor(prev / cols) === Math.floor(next / cols) ? 0 : 1;
+    if (segAxis === dAxis) return "body";
+  }
+
+  let body = [s.head, ...s.body];
+  let cars = s.cars;
+  let mask = s.mask;
+  let ate = -1;
+  if (grow) {
+    // New fruit joins the END of the train. The tail does not advance this step.
+    ate = L.fruitColor[fi];
+    cars = [...cars, ate];
+    mask &= ~(1 << fi);
+  } else {
+    body = body.slice(0, -1);
+  }
+
+  const state: State = { head: next, body, cars, mask, gf, sq: s.sq, dl: s.dl };
+  const dock = dockBeside(L, state, next);
+  if (dock) {
+    return {
+      state: dock.state,
+      moved: true,
+      stop: true,
+      ate,
+      delivered: dock.delivered,
+      crate: dock.crate,
+      crateCell: dock.crateCell,
+      replaced: dock.replaced,
+    };
+  }
+  return {
+    state,
+    moved: true,
+    stop: isStop(L, state, next) || isWon(state),
+    ate,
+    delivered: 0,
+    crate: -1,
+    crateCell: -1,
+    replaced: false,
+  };
+}
+
+/**
+ * Full swipe in direction d. The head slides until a wall, crate, gate, or dot stops it.
+ * Returns null when the swipe runs into the train's own body (a crash) or nothing changes.
+ */
+export function slide(L: Level, s: State, d: number): State | null {
+  let cur = s;
+  let moved = false;
+  for (let guard = 0; guard < 400; guard++) {
+    const r = stepOnce(L, cur, d);
+    if (r === "body") return null;
+    if (r === "wall") break;
+    cur = r.state;
+    // Unloading at a crate counts as a move even though the head stayed put.
+    if (r.moved || r.delivered > 0) moved = true;
+    if (r.stop) break;
+  }
+  return moved ? cur : null;
+}
+
+function key(s: State) {
+  return `${s.head}|${s.body.join(",")}|${s.cars.join(",")}|${s.mask}|${s.gf}|${s.sq}`;
+}
+
+export interface SolveResult {
+  /** Fewest swipes, or -1 when none was found. */
+  moves: number;
+  path: number[];
+  /** True when the search ran out of budget before covering every reachable state. */
+  budgetHit: boolean;
+  visited: number;
+}
+
+/** The field is clear: every fruit has been eaten. Cars may still be on the train, and refill takes over. */
+export function fieldClear(s: State) {
+  return s.mask === 0;
+}
+
+/** Breadth-first search over swipes. Gives the optimal swipe count when it finds one. */
+export function solve(L: Level, from: State, budget = 200000, goal: (s: State) => boolean = isWon): SolveResult {
+  if (goal(from)) return { moves: 0, path: [], budgetHit: false, visited: 1 };
+  const seen = new Set<string>([key(from)]);
+  type Node = { s: State; parent: number; d: number };
+  const nodes: Node[] = [{ s: from, parent: -1, d: -1 }];
+  for (let qi = 0; qi < nodes.length; qi++) {
+    const cur = nodes[qi];
+    for (let d = 0; d < 4; d++) {
+      const ns = slide(L, cur.s, d);
+      if (!ns) continue;
+      const k = key(ns);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      nodes.push({ s: ns, parent: qi, d });
+      if (goal(ns)) {
+        const path: number[] = [];
+        for (let i = nodes.length - 1; nodes[i].parent >= 0; i = nodes[i].parent) path.push(nodes[i].d);
+        path.reverse();
+        return { moves: path.length, path, budgetHit: false, visited: seen.size };
+      }
+      if (seen.size > budget) return { moves: -1, path: [], budgetHit: true, visited: seen.size };
+    }
+  }
+  return { moves: -1, path: [], budgetHit: false, visited: seen.size };
+}

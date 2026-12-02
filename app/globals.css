@@ -1,0 +1,58 @@
+:root {
+  --navy: #1f2a4d;
+  --blue: #3c57a8;
+  --blue-2: #4d60a7;
+  --violet: #6d63b5;
+  --lilac-bg: #f3f0f8;
+  --line: rgba(31, 42, 77, 0.1);
+  --radius: 18px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  margin: 0;
+  font-family: var(--font-montserrat), Montserrat, sans-serif;
+  color: var(--navy);
+  background: #fff;
+  -webkit-font-smoothing: antialiased;
+}
+
+a {
+  color: inherit;
+  text-decoration: none;
+}
+
+h1,
+h2,
+p {
+  margin: 0;
+}
+
+em {
+  font-style: italic;
+  font-weight: 700;
+  color: var(--blue-2);
+}
+
+.page-width {
+  width: 100%;
+  max-width: 1200px;
+  margin: 0 auto;
+  padding: 0 24px;
+}
+
+.eyebrow {
+  font-size: 11px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: #555;
+}
