@@ -14,6 +14,8 @@
 // - Fruit is picked up on the way and joins the END of the train.
 // - Win: no fruit on the board and an empty train.
 
+import { FRUIT_COUNT, GOLDEN_DELIVERY_SLOTS, GOLDEN_FRUIT } from "./fruits";
+
 export const DX = [0, 1, 0, -1];
 export const DY = [-1, 0, 1, 0];
 export const OPP = [2, 3, 0, 1];
@@ -126,7 +128,7 @@ export function parseLevel(d: LevelData): Level {
   });
   const board = new Uint8Array(n);
   for (const [x, y] of d.boards ?? []) board[y * cols + x] = 1;
-  const capacity: number[] = Array(8).fill(0);
+  const capacity: number[] = Array(FRUIT_COUNT).fill(0);
   for (const k of fruitColor) capacity[k]++;
   const L: Level = {
     cols,
@@ -234,11 +236,13 @@ function dockBeside(L: Level, s: State, cell: number): Dock | null {
     const station = L.crateAt[crate];
     if (station < 0) continue;
     const color = activeColor(L, s, station);
-    if (color < 0 || !s.cars.includes(color)) continue;
+    const golden = s.cars.filter((c) => c === GOLDEN_FRUIT).length;
+    const match = color >= 0 ? s.cars.filter((c) => c === color).length : 0;
+    if (color < 0 || (match === 0 && golden === 0)) continue;
     // Unloaded cars are removed on the spot. The cars behind them move up to close the gap, so the train
     // stays one connected trail and simply gets shorter at the tail.
-    const delivered = s.cars.filter((c) => c === color).length;
-    const cars = s.cars.filter((c) => c !== color);
+    const delivered = match + golden * GOLDEN_DELIVERY_SLOTS;
+    const cars = s.cars.filter((c) => c !== color && c !== GOLDEN_FRUIT);
     const body = s.body.slice(0, cars.length);
     // Count is kept per station, so a color can appear in several crates (even the same station's queue).
     const shift = 4 * station;

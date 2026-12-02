@@ -195,22 +195,23 @@ function candidate(n, rnd) {
     grid.push(row);
   }
 
-  // Gates sit on straight corridor cells: exactly two floor neighbours, opposite each other.
+  // Gates sit on junctions (3+ road exits) so there is always another way through at that spot.
   // Never next to a bridge, so the train cannot be stopped in the middle of a crossing.
   const gateCount = Math.min(3, 1 + Math.floor(n / 35));
   const gates = [];
+  const gateUsed = new Set();
   for (let i = 0; i < gateCount; i++) {
     const cand = pool.filter((c) => {
-      if (floorN(c) !== 2 || nearBridge(c)) return false;
-      const [x, y] = xy(c);
-      return (floorAt(x + 1, y) && floorAt(x - 1, y)) || (floorAt(x, y + 1) && floorAt(x, y - 1));
+      if (gateUsed.has(c) || floorN(c) < 3 || nearBridge(c)) return false;
+      return true;
     });
     if (!cand.length) break;
     const c = cand[Math.floor(rnd() * cand.length)];
+    gateUsed.add(c);
     pool.splice(pool.indexOf(c), 1);
     const [x, y] = xy(c);
-    const horiz = floorAt(x + 1, y) && floorAt(x - 1, y);
-    const dir = horiz ? (rnd() < 0.5 ? 1 : 3) : rnd() < 0.5 ? 0 : 2;
+    const openDirs = [0, 1, 2, 3].filter((d) => floorAt(x + DX[d], y + DY[d]));
+    const dir = openDirs[Math.floor(rnd() * openDirs.length)];
     gates.push([x, y, dir]);
   }
 

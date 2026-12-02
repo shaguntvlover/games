@@ -2,6 +2,28 @@
 // Swipe to slide the train until a wall or a crate stops it. Each crate unloads the cars of its color.
 // Bite your own train and the level restarts at once. No lives, no timers, no ads.
 
+import {
+  FRUIT_COUNT,
+  GOLDEN_COIN_BONUS,
+  GOLDEN_DELIVERY_SLOTS,
+  GOLDEN_FRUIT,
+  PALETTE,
+  fruitUsesShine,
+  isDeadEndSpur,
+} from "./fruits";
+import { haptic } from "./haptics";
+
+const CATALOG_LABELS = [
+  "Carrot",
+  "Blueberry",
+  "Red apple",
+  "Green apple",
+  "Grapes",
+  "Banana",
+  "Watermelon",
+  "Golden ★",
+];
+import { levelBadge, pickPraise } from "./juice";
 import { parseLevel, initialState, stepOnce, isStop, crateBeside, activeColor, computeDots, CRATE_FILL, DX, DY, type Level, type LevelData, type State } from "./level";
 import levelData from "./levels.json";
 import complexData from "./levels-complex.json";
@@ -21,12 +43,6 @@ export interface Summary {
   /** Crates filled and fruit eaten since the last payout, so a level resumed after a tail snip never pays twice. */
   newCrates: number;
   newEaten: number;
-}
-
-interface FruitColor {
-  name: string;
-  fill: string;
-  dark: string;
 }
 
 /** Everything an undo puts back: the train, the fruit on the field, the counters, and the crash count. */
@@ -53,15 +69,6 @@ interface Particle {
   text?: string;
 }
 
-const PALETTE: FruitColor[] = [
-  { name: "orange", fill: "#ff9a2e", dark: "#c25a0a" },
-  { name: "blue", fill: "#3d7bff", dark: "#1f4fc2" },
-  { name: "red", fill: "#e83b3b", dark: "#9e1c1c" },
-  { name: "green", fill: "#3dc24a", dark: "#1f8a2a" },
-  { name: "pink", fill: "#ff78c8", dark: "#c2338f" },
-  { name: "yellow", fill: "#ffd23a", dark: "#c99a00" },
-];
-
 const STANDARD_LEVELS = levelData as unknown as LevelData[];
 const COMPLEX_LEVELS = complexData as unknown as LevelData[];
 /** The level set in use. The complex set is the main game; ?maze=standard switches to the original 100 levels. */
@@ -84,8 +91,14 @@ export const MAGNET_RADIUS = 3.5;
 
 /** The last cell before a stop takes this many times as long, so the train slows down onto it. */
 const STOP_SLOW = 1.4;
+const SEG_LAG = 0.11;
+const SETTLE_DURATION = 0.22;
+const IMPACT_SQUASH = 0.11;
 /** A regeneration adds at least this many fruit, and a level starts with at least this many on the field. */
 const MIN_FIELD_FRUIT = 10;
+/** Each refill batch includes at least this many colors the active crates still need (up to 5). */
+const MIN_URGENT_FIELD_FRUIT = 4;
+const MAX_URGENT_FIELD_FRUIT = 5;
 
 const rand = (a: number, b: number) => a + Math.random() * (b - a);
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
@@ -161,6 +174,14 @@ export class SnackyEngine {
   private audio: AudioContext | null = null;
   private muted = false;
   private coins = 0;
+  private settleT = 0;
+  private impactSquash = 0;
+  private carPulse: number[] = [];
+  /** Fruit index -> pop-in timer (negative = waiting to appear). */
+  private fruitPop = new Map<number, number>();
+  /** Gate index -> flip wobble seconds left. */
+  private gateFlip = new Map<number, number>();
+  private onBonusCoins: ((n: number) => void) | null = null;
 
   constructor(
     private canvas: HTMLCanvasElement,
@@ -261,7 +282,10 @@ export class SnackyEngine {
   steer(d: number) {
     if (this.phase !== "playing") return;
     if (!this.sliding) {
-      if (stepOnce(this.L, this.s, d) !== "wall") this.pushUndo(); // a swipe straight into a wall changes nothing, so it is not undoable
+      if (stepOnce(this.L, this.s, d) !== "wall") {
+        this.pushUndo(); // a swipe straight into a wall changes nothing, so it is not undoable
+        haptic("tap");
+      }
       this.dir = d;
       this.sliding = true;
       this.stopping = false;
@@ -305,8 +329,172 @@ export class SnackyEngine {
     this.t = 0;
     this.crashT = 0;
     this.shake = 0;
+    this.settleT = 0;
+    this.impactSquash = 0;
+    this.carPulse = [];
+    this.fruitPop.clear();
+    this.gateFlip.clear();
     this.layout();
     this.refill(true); // a level starts with at least 10 fruit on the field
+    this.primeFruitSpawn();
+    this.maybeSpawnGolden();
+  }
+
+  setBonusCoinListener(cb: ((n: number) => void) | null) {
+    this.onBonusCoins = cb;
+  }
+
+  /** Drive shimmer on golden fruit in the menu catalog. */
+  setAnimTime(t: number) {
+    this.t = t;
+  }
+
+  /** Fruit silhouettes + crate stripe colors (menu reference). */
+  renderFruitCatalog() {
+    const { ctx, W, H, dpr } = this;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    this.drawFruitCatalogGrid(W, H);
+  }
+
+  private drawFruitCatalogGrid(W: number, H: number) {
+    const { ctx } = this;
+    const cols = 4;
+    const rows = 2;
+    const pad = 10;
+    const top = 36;
+    const cellW = (W - pad * (cols + 1)) / cols;
+    const cellH = (H - top - pad * (rows + 1)) / rows;
+
+    ctx.fillStyle = "#17122e";
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#ffd54a";
+    ctx.font = `900 ${clamp(W * 0.055, 15, 20)}px ${FONT}`;
+    ctx.fillText("Fruit guide · crate stripe colors", W / 2, pad + 14);
+
+    for (let k = 0; k < FRUIT_COUNT; k++) {
+      const colIdx = k % cols;
+      const row = Math.floor(k / cols);
+      const x0 = pad + colIdx * (cellW + pad);
+      const y0 = top + pad + row * (cellH + pad);
+      const cx = x0 + cellW / 2;
+      const cy = y0 + cellH * 0.36;
+      const r = Math.min(cellW, cellH) * 0.19;
+      const st = PALETTE[k];
+
+      ctx.fillStyle = "rgba(255,255,255,0.07)";
+      ctx.beginPath();
+      ctx.roundRect(x0, y0, cellW, cellH, 10);
+      ctx.fill();
+
+      this.fruitBall(cx, cy - r * 0.15, r, k, true);
+
+      const s = Math.min(cellW * 0.52, 48);
+      const wx = cx - s / 2;
+      const wy = cy + r * 1.05;
+      const wood = "#c98a45";
+      const woodDark = "#4a2a10";
+      ctx.fillStyle = wood;
+      ctx.beginPath();
+      ctx.roundRect(wx, wy, s, s * 0.52, s * 0.1);
+      ctx.fill();
+      ctx.strokeStyle = woodDark;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.fillStyle = st.fill;
+      ctx.beginPath();
+      ctx.roundRect(wx, wy + s * 0.36, s, s * 0.11, [s * 0.04, s * 0.04, 0, 0]);
+      ctx.fill();
+      ctx.strokeStyle = st.dark;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      ctx.fillStyle = "#fff";
+      ctx.font = `800 ${clamp(cellW * 0.105, 10, 13)}px ${FONT}`;
+      ctx.fillText(`ID ${k} · ${CATALOG_LABELS[k]}`, cx, y0 + cellH - 30);
+      ctx.font = `600 ${clamp(cellW * 0.09, 9, 11)}px ${FONT}`;
+      ctx.fillStyle = "rgba(255,255,255,0.8)";
+      ctx.fillText(st.fill.toUpperCase(), cx, y0 + cellH - 14);
+      if (k === GOLDEN_FRUIT) {
+        ctx.fillStyle = "#ffe566";
+        ctx.font = `700 ${clamp(cellW * 0.08, 8, 10)}px ${FONT}`;
+        ctx.fillText("Bonus spawn only", cx, y0 + cellH - 2);
+      }
+    }
+  }
+
+  /** Rare shiny fruit on a dead-end spur (bonus coins + multi-slot delivery). */
+  private maybeSpawnGolden() {
+    if (this.n < 8) return;
+    const chance = this.n >= 28 ? 0.78 : this.n >= 18 ? 0.58 : 0.38;
+    if (Math.random() > chance) return;
+    const L = this.L;
+    const spurs: number[] = [];
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      if (!isDeadEndSpur(L, c)) continue;
+      if (L.fruitIdx[c] >= 0 && (this.s.mask & (1 << L.fruitIdx[c]))) continue;
+      if (L.gateAt[c] >= 0 || L.bridge[c] >= 0) continue;
+      spurs.push(c);
+    }
+    if (!spurs.length) return;
+    const cell = spurs[Math.floor(Math.random() * spurs.length)];
+    const idx = L.fruitColor.length;
+    if (idx >= 31) return;
+    L.fruitColor.push(GOLDEN_FRUIT);
+    L.fruitIdx[cell] = idx;
+    this.s = { ...this.s, mask: this.s.mask | (1 << idx) };
+    this.fruitPop.set(idx, -0.08);
+  }
+
+  /** Staggered pop-in when a level (or refill batch) places fruit on the field. */
+  private primeFruitSpawn(fromFruitIndex = 0) {
+    const { fruitIdx } = this.L;
+    let i = 0;
+    for (let c = 0; c < this.L.cols * this.L.rows; c++) {
+      const fi = fruitIdx[c];
+      if (fi < fromFruitIndex || !(this.s.mask & (1 << fi))) continue;
+      if (this.fruitPop.has(fi)) continue;
+      this.fruitPop.set(fi, -i * 0.04);
+      i++;
+    }
+  }
+
+  private fruitPopScale(fi: number): number {
+    const t = this.fruitPop.get(fi);
+    if (t === undefined) return 1;
+    if (t < 0) return 0;
+    const u = Math.min(1, t / 0.38);
+    return 0.15 + 0.95 * (1 - (1 - u) ** 3);
+  }
+
+  private easeInOut(f: number) {
+    return f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
+  }
+
+  private easeOut(f: number) {
+    return 1 - (1 - f) ** 2;
+  }
+
+  private headSlideT() {
+    if (!this.sliding) return 1;
+    const f = clamp(this.acc / this.moveDur, 0, 1);
+    return this.moveEase ? this.easeOut(f) : this.easeInOut(f);
+  }
+
+  private segmentSlideT(i: number, headT: number) {
+    let t = headT - i * SEG_LAG;
+    if (this.settleT > 0 && i > 0) {
+      const u = 1 - this.settleT / SETTLE_DURATION;
+      t = Math.min(1, t + (1 - headT) * u);
+    }
+    t = clamp(t, 0, 1);
+    return this.moveEase ? this.easeOut(t) : this.easeInOut(t);
+  }
+
+  private bridgeArcDy(cell: number, segT: number) {
+    if (this.L.bridge[cell] < 0) return 0;
+    return -this.cs * 0.2 * Math.sin(Math.PI * clamp(segT, 0, 1));
   }
 
   private path(s: State) {
@@ -337,8 +525,8 @@ export class SnackyEngine {
   }
 
   private interval() {
-    // Speeds up gently with the level, from 8 to 12 cells per second.
-    return 1 / Math.min(12, 8 + (this.n - 1) * 0.05);
+    // Speeds up gently with the level, from 15 to 22 cells per second.
+    return 1 / Math.min(22, 15 + (this.n - 1) * 0.06);
   }
 
   /** Called after the train stops. A queued swipe starts the next slide right away. */
@@ -367,13 +555,21 @@ export class SnackyEngine {
     if (r === "wall") {
       this.prevPath = this.path(this.s);
       this.sliding = false;
+      this.impactSquash = IMPACT_SQUASH * 0.85;
       this.afterStop();
       return;
     }
 
     if (r.moved) this.prevPath = this.path(this.s);
     const gotBefore = this.gotTotal();
+    const gf0 = this.s.gf;
+    const goldenBefore = this.s.cars.filter((c) => c === GOLDEN_FRUIT).length;
     this.s = r.state;
+    if (r.moved && this.s.gf !== gf0) {
+      for (let g = 0; g < 16; g++) {
+        if (((gf0 ^ this.s.gf) >> g) & 1) this.gateFlip.set(g, 0.45);
+      }
+    }
     if (!r.moved) this.prevPath = this.path(this.s);
     // A move onto a stop takes longer and eases out, so the train slows down onto the dot.
     this.moveEase = r.stop;
@@ -381,23 +577,41 @@ export class SnackyEngine {
 
     if (r.ate >= 0) {
       this.eaten++;
-      this.burst(this.s.head, [PALETTE[r.ate].fill, "#fff"], 8);
-      this.tone(620 + Math.min(this.s.cars.length, 20) * 14, 0.08, "triangle", 0.05, 900);
+      const ateCol = r.ate;
+      const burstCol = PALETTE[ateCol]?.fill ?? "#ffd54a";
+      this.burst(this.s.head, [burstCol, "#fff", "#ffd54a"], r.ate === GOLDEN_FRUIT ? 14 : 8, r.ate === GOLDEN_FRUIT ? "BONUS!" : undefined);
+      if (r.ate === GOLDEN_FRUIT) {
+        this.onBonusCoins?.(GOLDEN_COIN_BONUS);
+        haptic("deliver");
+        this.tone(880, 0.12, "triangle", 0.08, 1320);
+      } else {
+        this.tone(620 + Math.min(this.s.cars.length, 20) * 14, 0.08, "triangle", 0.05, 900);
+        haptic("nibble");
+      }
+      this.carPulse = this.s.cars.map((_, ci) => 0.32 + ci * 0.028);
+      const eatenFi = this.L.fruitIdx[this.s.head];
+      if (eatenFi >= 0) this.fruitPop.delete(eatenFi);
     }
     if (r.delivered > 0) {
       // Only fruit that fits in the crate counts. Anything past a full crate is dropped and not counted.
       const fitted = this.gotTotal() - gotBefore;
       this.delivered += fitted;
+      const goldenAfter = this.s.cars.filter((c) => c === GOLDEN_FRUIT).length;
+      const goldenUsed = goldenBefore - goldenAfter;
+      if (goldenUsed > 0) this.onBonusCoins?.(GOLDEN_COIN_BONUS * goldenUsed);
       this.crateShake.set(r.crateCell, 0.4);
       this.burst(r.crateCell, [PALETTE[r.crate].fill, "#fff", "#ffd54a"], 18, `+${fitted}`);
       this.tone(520, 0.12, "triangle", 0.07, 1040);
       this.tone(780, 0.16, "triangle", 0.06, undefined, 0.1);
+      haptic("deliver");
+      this.burst(r.crateCell, ["#fff", "#fff8e8", "#ffd54a", "#ff8fc2", "#9be58b"], 22, pickPraise(this.delivered));
     }
     if (r.replaced) {
       // The crate is full: it fades away, then the station's next crate (if any) pops in.
       this.leaving.push({ cell: r.crateCell, k: r.crate, count: CRATE_CAP, t: 0 });
       this.appear[this.L.crateAt[r.crateCell]] = -0.7;
       this.burst(r.crateCell, ["#ffd54a", "#fff", PALETTE[r.crate].fill], 14);
+      haptic("crate");
     }
 
     if (this.done()) {
@@ -436,6 +650,9 @@ export class SnackyEngine {
     this.sliding = false;
     this.tone(180, 0.35, "sawtooth", 0.09, 40);
     this.burst(this.s.head, ["#fff", "#ff5d8f", "#ffb3c6"], 16);
+    haptic("crash");
+    this.impactSquash = 0.14;
+    this.settleT = 0;
   }
 
   /** Call after paying out a summary. Whatever it counted is not paid again later in the same level. */
@@ -467,6 +684,7 @@ export class SnackyEngine {
     this.magnetT = MAGNET_SECONDS;
     this.notifyMagnet();
     this.tone(300, 0.2, "sawtooth", 0.05, 700);
+    haptic("magnet");
     this.pullFruit();
     return true;
   }
@@ -491,7 +709,13 @@ export class SnackyEngine {
       const k = L.fruitColor[fi];
       let station = -1;
       for (let i = 0; i < L.stationCell.length; i++) {
-        if (activeColor(L, st, i) === k && (this.appear[i] ?? 9) >= 0) {
+        if ((this.appear[i] ?? 9) < 0) continue;
+        if (k === GOLDEN_FRUIT) {
+          if (activeColor(L, st, i) >= 0) {
+            station = i;
+            break;
+          }
+        } else if (activeColor(L, st, i) === k) {
           station = i;
           break;
         }
@@ -499,11 +723,12 @@ export class SnackyEngine {
       if (station < 0) continue;
       const shift = 4 * station;
       const have = (st.dl >> shift) & 15;
-      const replaced = have + 1 >= CRATE_CAP;
+      const slotGain = k === GOLDEN_FRUIT ? GOLDEN_DELIVERY_SLOTS : 1;
+      const replaced = have + slotGain >= CRATE_CAP;
       st = {
         ...st,
         mask: st.mask & ~(1 << fi),
-        dl: (st.dl & ~(15 << shift)) | ((replaced ? 0 : have + 1) << shift),
+        dl: (st.dl & ~(15 << shift)) | ((replaced ? 0 : Math.min(15, have + slotGain)) << shift),
         sq: replaced ? st.sq + (1 << (3 * station)) : st.sq,
       };
       this.eaten++;
@@ -521,6 +746,7 @@ export class SnackyEngine {
     if (!pulled) return;
     this.s = st;
     this.tone(700 + Math.min(pulled, 6) * 60, 0.1, "triangle", 0.05, 1100);
+    haptic(pulled > 2 ? "deliver" : "nibble");
     if (this.done()) {
       this.win();
       return;
@@ -594,6 +820,7 @@ export class SnackyEngine {
     this.shake = 0;
     this.phase = "playing";
     this.tone(440, 0.08, "triangle", 0.05, 330);
+    haptic("tap");
     this.notifyUndo();
     this.emit();
     return true;
@@ -667,10 +894,12 @@ export class SnackyEngine {
     this.magnetT = 0;
     this.notifyMagnet();
     this.sliding = false;
-    this.burst(this.s.head, ["#ffd54a", "#ff8fc2", "#7ad7ff", "#9be58b"], 40);
+    this.burst(this.s.head, ["#ffd54a", "#ff8fc2", "#7ad7ff", "#9be58b", "#fff"], 48);
+    this.burst(this.s.head, ["#fff", "#fff", "#ffd54a"], 18, "UNLOCKED!");
     this.tone(523, 0.12, "triangle", 0.07);
     this.tone(659, 0.12, "triangle", 0.07, undefined, 0.12);
     this.tone(784, 0.25, "triangle", 0.07, undefined, 0.24);
+    haptic("win");
     this.emit();
   }
 
@@ -696,6 +925,17 @@ export class SnackyEngine {
     this.t += dt;
     this.shake = Math.max(0, this.shake - dt * 1.5);
     this.banner = Math.max(0, this.banner - dt);
+    this.impactSquash = Math.max(0, this.impactSquash - dt);
+    this.settleT = Math.max(0, this.settleT - dt);
+    if (this.carPulse.length) this.carPulse = this.carPulse.map((p) => Math.max(0, p - dt));
+    for (const [fi, t] of this.fruitPop) {
+      if (t < 0.45) this.fruitPop.set(fi, t + dt);
+      else this.fruitPop.delete(fi);
+    }
+    for (const [g, left] of this.gateFlip) {
+      if (left <= dt) this.gateFlip.delete(g);
+      else this.gateFlip.set(g, left - dt);
+    }
     for (const p of this.particles) {
       p.life += dt;
       p.x += p.vx * dt;
@@ -729,6 +969,8 @@ export class SnackyEngine {
           this.stopping = false;
           this.acc = 0;
           this.sliding = false;
+          this.impactSquash = IMPACT_SQUASH;
+          this.settleT = SETTLE_DURATION;
           this.afterStop();
           break;
         }
@@ -1051,6 +1293,9 @@ export class SnackyEngine {
       const open = (L.gateDir[g] + ((this.s.gf >> g) & 1) * 2) % 4;
       const ax = DX[open];
       const ay = DY[open];
+      const flip = this.gateFlip.get(g) ?? 0;
+      const wobble = flip > 0 ? Math.sin((1 - flip / 0.45) * Math.PI) * cs * 0.08 : 0;
+      const pulse = Math.sin(this.t * 9 + g * 1.7) * cs * 0.05;
       const s = cs * 0.92;
 
       ctx.fillStyle = "#e0b040";
@@ -1066,7 +1311,8 @@ export class SnackyEngine {
       const py = ax;
       ctx.fillStyle = "#fff6c8";
       ctx.beginPath();
-      ctx.moveTo(p.x + ax * cs * 0.34, p.y + ay * cs * 0.34);
+      const lead = 0.34 + pulse / cs + wobble / cs;
+      ctx.moveTo(p.x + ax * cs * lead, p.y + ay * cs * lead);
       ctx.lineTo(p.x + ax * cs * 0.02 + px * cs * 0.3, p.y + ay * cs * 0.02 + py * cs * 0.3);
       ctx.lineTo(p.x + ax * cs * 0.02 + px * cs * 0.12, p.y + ay * cs * 0.02 + py * cs * 0.12);
       ctx.lineTo(p.x - ax * cs * 0.3 + px * cs * 0.12, p.y - ay * cs * 0.3 + py * cs * 0.12);
@@ -1101,6 +1347,7 @@ export class SnackyEngine {
     this.clearUndo();
     this.burst(cell, ["#c98a45", "#ffd23a", "#fff"], 14);
     this.tone(330, 0.1, "square", 0.05, 660);
+    haptic("thud");
     return true;
   }
 
@@ -1141,6 +1388,7 @@ export class SnackyEngine {
       fruitColor[i] = colors[j];
     });
     this.clearUndo();
+    haptic("shuffle");
     return true;
   }
 
@@ -1205,7 +1453,11 @@ export class SnackyEngine {
       ctx.fill();
     }
     void col;
-    this.fruitShape(x, y, r, k);
+    let drawR = r;
+    if (k === 0) drawR = r * 1.16;
+    if (k === 5) drawR = r * 1.22;
+    if (k === 6) drawR = r * 1.32;
+    this.fruitShape(x, y, drawR, k);
   }
 
   /** Radial fill for a fruit body, lit from the upper left. */
@@ -1275,46 +1527,150 @@ export class SnackyEngine {
     ctx.stroke();
   }
 
-  /** One fruit per color: 0 orange, 1 blueberry, 2 apple, 3 pear, 4 strawberry, 5 lemon. */
+  /** Glitter ring for the rare golden fruit. */
+  private goldenGlimmer(x: number, y: number, r: number) {
+    const { ctx } = this;
+    const spin = this.t * 2.2;
+    for (let i = 0; i < 6; i++) {
+      const a = spin + (i * Math.PI) / 3;
+      ctx.fillStyle = i % 2 === 0 ? "rgba(255,248,180,0.95)" : "rgba(255,210,80,0.75)";
+      ctx.beginPath();
+      ctx.arc(x + Math.cos(a) * r * 0.95, y + Math.sin(a) * r * 0.95, r * 0.11, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const g = ctx.createRadialGradient(x, y, r * 0.2, x, y, r * 1.25);
+    g.addColorStop(0, "rgba(255,255,255,0.55)");
+    g.addColorStop(1, "rgba(255,215,80,0)");
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(x, y, r * 1.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  /** Three-banana bunch — upright like the carrot: slight tilt, greens on top, tips down. */
+  private drawBananaBunch(x: number, y: number, r: number) {
+    const { ctx } = this;
+    const col = PALETTE[5];
+    const edge = "rgba(0,0,0,0.35)";
+
+    const drawOne = (ox: number, oy: number, rot: number, scale: number, bulge: number) => {
+      ctx.save();
+      ctx.translate(ox * r, oy * r);
+      ctx.rotate(rot);
+      ctx.scale(scale, scale);
+
+      const bananaPath = () => {
+        ctx.beginPath();
+        ctx.moveTo(-r * 0.76, r * 0.06);
+        ctx.bezierCurveTo(-r * 0.34, -r * 0.36, r * 0.36, -r * 0.32, r * 0.9, -r * 0.06);
+        ctx.bezierCurveTo(r * 0.62, r * (0.48 + bulge), r * 0.08, r * (0.62 + bulge), -r * 0.76, r * 0.06);
+        ctx.closePath();
+      };
+
+      this.fruitFill(-r * 0.08, r * 0.05, r * 1.05, "#fff6a8", col.fill, col.dark);
+      bananaPath();
+      ctx.fill();
+      ctx.strokeStyle = edge;
+      ctx.lineWidth = Math.max(1, r * 0.07);
+      ctx.lineJoin = "round";
+      ctx.stroke();
+
+      ctx.strokeStyle = "rgba(150,95,0,0.38)";
+      ctx.lineWidth = Math.max(0.8, r * 0.04);
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.58, r * 0.02);
+      ctx.bezierCurveTo(-r * 0.18, -r * 0.14, r * 0.32, -r * 0.12, r * 0.72, -r * 0.04);
+      ctx.stroke();
+
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      ctx.beginPath();
+      ctx.ellipse(r * 0.05, -r * 0.14, r * 0.18, r * 0.06, -0.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = col.dark;
+      ctx.beginPath();
+      ctx.arc(r * 0.92, -r * 0.02, r * 0.06, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.restore();
+    };
+
+    // Horizontal bunch rotated upright; same slight tilt as the carrot body (0.08 rad).
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(-Math.PI / 2 + 0.08);
+    ctx.translate(0, r * 0.14);
+
+    drawOne(-0.05, -0.18, -0.1, 0.86, 0.02);
+    drawOne(0.08, -0.12, 0.05, 0.9, 0.04);
+    drawOne(0, 0.1, 0.12, 1, 0.08);
+
+    ctx.restore();
+
+    const topY = y - r * 0.86;
+    for (const a of [-2.35, -1.75, -1.15, -0.55, 0.05, 0.55]) {
+      this.leaf(x + Math.cos(a) * r * 0.06, topY, r * 0.52, a);
+    }
+    ctx.fillStyle = "#2f9a2a";
+    ctx.beginPath();
+    ctx.arc(x, topY + r * 0.08, r * 0.14, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  /** 0 carrot … 5 banana, 6 watermelon, 7 golden. */
   private fruitShape(x: number, y: number, r: number, k: number) {
     const { ctx } = this;
     const edge = "rgba(0,0,0,0.35)";
     ctx.lineWidth = Math.max(1, r * 0.07);
     ctx.strokeStyle = edge;
     ctx.lineJoin = "round";
+    const col = PALETTE[k] ?? PALETTE[GOLDEN_FRUIT];
 
     if (k === 0) {
-      // orange
-      const R = r * 0.92;
-      this.fruitFill(x, y, R, "#ffd27a", "#ff9a2e", "#c25a0a");
+      // Carrot — wide bulb + long tip; greens upright so it reads on tiny train cars.
+      ctx.save();
+      ctx.translate(x, y);
+      ctx.rotate(0.08);
+      this.fruitFill(0, r * 0.08, r * 1.15, "#ffd080", "#ff7c1a", "#b84f0a");
       ctx.beginPath();
-      ctx.arc(x, y + r * 0.04, R, 0, Math.PI * 2);
+      ctx.moveTo(0, r * 1.02);
+      ctx.quadraticCurveTo(r * 0.42, r * 0.62, r * 0.34, r * 0.12);
+      ctx.quadraticCurveTo(r * 0.3, -r * 0.38, r * 0.14, -r * 0.62);
+      ctx.quadraticCurveTo(r * 0.06, -r * 0.78, 0, -r * 0.82);
+      ctx.quadraticCurveTo(-r * 0.06, -r * 0.78, -r * 0.14, -r * 0.62);
+      ctx.quadraticCurveTo(-r * 0.3, -r * 0.38, -r * 0.34, r * 0.12);
+      ctx.quadraticCurveTo(-r * 0.42, r * 0.62, 0, r * 1.02);
+      ctx.closePath();
       ctx.fill();
+      ctx.strokeStyle = "rgba(70,32,0,0.7)";
+      ctx.lineWidth = Math.max(1.5, r * 0.11);
       ctx.stroke();
-      ctx.fillStyle = "rgba(160,60,0,0.35)";
-      for (const [dx, dy] of [
-        [-0.35, 0.1],
-        [0.2, 0.3],
-        [0.4, -0.1],
-        [-0.1, 0.55],
-        [0.05, -0.15],
-      ]) {
+      ctx.strokeStyle = "rgba(140,55,0,0.45)";
+      ctx.lineWidth = Math.max(1, r * 0.06);
+      ctx.lineCap = "round";
+      for (const ty of [0.05, 0.38, 0.68]) {
+        const halfW = r * (0.34 - ty * 0.18);
         ctx.beginPath();
-        ctx.arc(x + dx * r, y + dy * r, r * 0.04, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.moveTo(-halfW, ty * r);
+        ctx.lineTo(halfW, ty * r);
+        ctx.stroke();
       }
-      this.stem(x, y - r * 0.82, x, y - r * 0.95, r * 0.12);
-      this.leaf(x, y - r * 0.86, r * 0.62, -0.45);
-      this.shine(x, y, r);
+      ctx.restore();
+      const topY = y - r * 0.86;
+      for (const a of [-2.35, -1.75, -1.15, -0.55, 0.05, 0.55]) {
+        this.leaf(x + Math.cos(a) * r * 0.06, topY, r * 0.58, a);
+      }
+      ctx.fillStyle = "#2f9a2a";
+      ctx.beginPath();
+      ctx.arc(x, topY + r * 0.08, r * 0.14, 0, Math.PI * 2);
+      ctx.fill();
     } else if (k === 1) {
-      // blueberry
       const R = r * 0.88;
-      this.fruitFill(x, y, R, "#a9c4ff", "#3d6fe0", "#1b3a94");
+      this.fruitFill(x, y, R, "#a9c4ff", col.fill, col.dark);
       ctx.beginPath();
       ctx.arc(x, y + r * 0.05, R, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
-      // crown
       ctx.fillStyle = "#13296b";
       ctx.beginPath();
       for (let i = 0; i < 10; i++) {
@@ -1327,9 +1683,7 @@ export class SnackyEngine {
       }
       ctx.closePath();
       ctx.fill();
-      this.shine(x, y + r * 0.1, r);
     } else if (k === 2) {
-      // apple
       ctx.beginPath();
       ctx.moveTo(x, y - r * 0.55);
       ctx.bezierCurveTo(x + r * 0.35, y - r * 0.92, x + r * 1.0, y - r * 0.55, x + r * 0.92, y + r * 0.15);
@@ -1337,81 +1691,116 @@ export class SnackyEngine {
       ctx.bezierCurveTo(x - r * 0.4, y + r * 1.0, x - r * 0.85, y + r * 0.75, x - r * 0.92, y + r * 0.15);
       ctx.bezierCurveTo(x - r * 1.0, y - r * 0.55, x - r * 0.35, y - r * 0.92, x, y - r * 0.55);
       ctx.closePath();
-      this.fruitFill(x, y, r, "#ff8a8a", "#e83b3b", "#9e1c1c");
+      this.fruitFill(x, y, r, "#ff8a8a", col.fill, col.dark);
       ctx.fill();
       ctx.stroke();
       this.stem(x, y - r * 0.5, x + r * 0.1, y - r * 0.98, r * 0.13);
       this.leaf(x + r * 0.08, y - r * 0.8, r * 0.58, -0.55);
-      this.shine(x, y, r);
     } else if (k === 3) {
-      // pear
-      this.fruitFill(x, y, r, "#d8f59a", "#7fce3d", "#3f8a1f");
+      // green apple — squat round silhouette
       ctx.beginPath();
-      ctx.moveTo(x - r * 0.38, y - r * 0.55);
-      ctx.bezierCurveTo(x - r * 0.38, y - r * 0.95, x + r * 0.38, y - r * 0.95, x + r * 0.38, y - r * 0.55);
-      ctx.bezierCurveTo(x + r * 0.42, y - r * 0.15, x + r * 0.95, y - r * 0.05, x + r * 0.9, y + r * 0.45);
-      ctx.bezierCurveTo(x + r * 0.85, y + r * 0.95, x - r * 0.85, y + r * 0.95, x - r * 0.9, y + r * 0.45);
-      ctx.bezierCurveTo(x - r * 0.95, y - r * 0.05, x - r * 0.42, y - r * 0.15, x - r * 0.38, y - r * 0.55);
+      ctx.moveTo(x, y - r * 0.62);
+      ctx.bezierCurveTo(x + r * 0.55, y - r * 0.95, x + r * 0.98, y - r * 0.35, x + r * 0.88, y + r * 0.2);
+      ctx.bezierCurveTo(x + r * 0.82, y + r * 0.88, x - r * 0.82, y + r * 0.88, x - r * 0.88, y + r * 0.2);
+      ctx.bezierCurveTo(x - r * 0.98, y - r * 0.35, x - r * 0.55, y - r * 0.95, x, y - r * 0.62);
       ctx.closePath();
+      this.fruitFill(x, y, r, "#b8f0a0", col.fill, col.dark);
       ctx.fill();
       ctx.stroke();
-      this.stem(x, y - r * 0.8, x + r * 0.08, y - r * 1.0, r * 0.12);
-      this.leaf(x + r * 0.04, y - r * 0.84, r * 0.5, -0.5);
-      this.shine(x - r * 0.1, y + r * 0.2, r);
+      this.stem(x, y - r * 0.55, x + r * 0.06, y - r * 0.92, r * 0.11);
+      this.leaf(x + r * 0.12, y - r * 0.82, r * 0.52, -0.35);
     } else if (k === 4) {
-      // strawberry
-      ctx.beginPath();
-      ctx.moveTo(x - r * 0.88, y - r * 0.4);
-      ctx.bezierCurveTo(x - r * 0.88, y - r * 0.9, x + r * 0.88, y - r * 0.9, x + r * 0.88, y - r * 0.4);
-      ctx.bezierCurveTo(x + r * 0.88, y + r * 0.25, x + r * 0.32, y + r * 0.85, x, y + r * 0.98);
-      ctx.bezierCurveTo(x - r * 0.32, y + r * 0.85, x - r * 0.88, y + r * 0.25, x - r * 0.88, y - r * 0.4);
-      ctx.closePath();
-      this.fruitFill(x, y, r, "#ffa3cf", "#ff4f93", "#b81f68");
-      ctx.fill();
-      ctx.stroke();
-      // seeds
-      ctx.fillStyle = "#ffe07a";
-      for (const [dx, dy] of [
-        [-0.45, -0.2],
-        [0, -0.3],
-        [0.45, -0.2],
-        [-0.25, 0.1],
-        [0.25, 0.1],
-        [-0.55, 0.25],
-        [0.55, 0.25],
-        [0, 0.4],
-        [-0.22, 0.62],
-        [0.22, 0.62],
-      ]) {
+      // grapes — purple cluster
+      const pts: [number, number, number][] = [
+        [0, -0.35, 0.28],
+        [-0.32, -0.1, 0.26],
+        [0.32, -0.1, 0.26],
+        [-0.2, 0.28, 0.24],
+        [0.2, 0.28, 0.24],
+        [0, 0.55, 0.22],
+      ];
+      for (const [dx, dy, rad] of pts) {
+        this.fruitFill(x + dx * r, y + dy * r, r * rad, "#d4b8ff", col.fill, col.dark);
         ctx.beginPath();
-        ctx.ellipse(x + dx * r, y + dy * r, r * 0.05, r * 0.075, 0, 0, Math.PI * 2);
+        ctx.arc(x + dx * r, y + dy * r, r * rad, 0, Math.PI * 2);
         ctx.fill();
+        ctx.stroke();
       }
-      // leafy cap
-      for (const a of [-2.55, -1.95, -1.2, -0.6]) this.leaf(x, y - r * 0.62, r * 0.6, a);
-      this.shine(x, y - r * 0.05, r);
-    } else {
-      // lemon, tilted
+      this.stem(x, y - r * 0.55, x, y - r * 0.78, r * 0.1);
+      this.leaf(x, y - r * 0.72, r * 0.48, -0.2);
+    } else if (k === 5) {
+      this.drawBananaBunch(x, y, r);
+    } else if (k === 6) {
+      // watermelon — curved slice with rind, pith, flesh
       ctx.save();
       ctx.translate(x, y);
-      ctx.rotate(-0.5);
-      this.fruitFill(0, 0, r, "#fff2a0", "#ffd23a", "#c99a00");
+      ctx.rotate(-0.12);
+      const pivotY = r * 0.45;
+      const outer = r * 1.05;
+      const inner = r * 0.62;
+      const a0 = Math.PI * 1.12;
+      const a1 = Math.PI * 1.88;
+
+      ctx.fillStyle = "#2fa85c";
       ctx.beginPath();
-      ctx.moveTo(-r * 1.0, 0);
-      ctx.bezierCurveTo(-r * 0.85, -r * 0.82, r * 0.85, -r * 0.82, r * 1.0, 0);
-      ctx.bezierCurveTo(r * 0.85, r * 0.82, -r * 0.85, r * 0.82, -r * 1.0, 0);
+      ctx.arc(0, pivotY, outer, a0, a1);
+      ctx.lineTo(0, pivotY - inner * 0.12);
+      ctx.closePath();
+      ctx.fill();
+
+      this.fruitFill(0, pivotY, inner, "#ff9bb8", col.fill, col.dark);
+      ctx.beginPath();
+      ctx.arc(0, pivotY, inner, a0 + 0.05, a1 - 0.05);
+      ctx.lineTo(0, pivotY - inner * 0.05);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = "rgba(80,0,35,0.55)";
+      for (const [ang, dist] of [
+        [1.35, 0.35],
+        [1.48, 0.5],
+        [1.62, 0.38],
+        [1.75, 0.55],
+        [1.58, 0.68],
+      ]) {
+        const sx = Math.cos(ang) * dist * inner;
+        const sy = pivotY + Math.sin(ang) * dist * inner;
+        ctx.beginPath();
+        ctx.ellipse(sx, sy, r * 0.05, r * 0.07, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    } else if (k === GOLDEN_FRUIT) {
+      const outer = r * 0.98;
+      const inner = r * 0.38;
+      this.fruitFill(x, y, outer, "#fff9c8", col.fill, "#e8b020");
+      ctx.beginPath();
+      for (let i = 0; i < 10; i++) {
+        const a = -Math.PI / 2 + (i * Math.PI) / 5;
+        const rad = i % 2 === 0 ? outer : inner;
+        const px = x + Math.cos(a) * rad;
+        const py = y + Math.sin(a) * rad;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = "#c99a00";
+      ctx.fillStyle = "rgba(255,255,255,0.35)";
       ctx.beginPath();
-      ctx.arc(-r * 1.0, 0, r * 0.09, 0, Math.PI * 2);
-      ctx.arc(r * 1.0, 0, r * 0.09, 0, Math.PI * 2);
+      for (let i = 0; i < 5; i++) {
+        const a = -Math.PI / 2 + (i * 2 * Math.PI) / 5;
+        const px = x + Math.cos(a) * outer * 0.55;
+        const py = y + Math.sin(a) * outer * 0.55;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
       ctx.fill();
-      ctx.restore();
-      this.leaf(x + r * 0.7, y - r * 0.38, r * 0.45, -0.9);
-      this.shine(x, y, r);
+      this.goldenGlimmer(x, y, r);
     }
+
+    if (fruitUsesShine(k)) this.shine(x, y, r);
   }
 
   /** Fruit delivered into station i's current crate. */
@@ -1435,34 +1824,74 @@ export class SnackyEngine {
     return true;
   }
 
+  /** Every color any station queue will ever show (field fruit must be one of these). */
+  private levelCrateColors(): number[] {
+    const seen = new Set<number>();
+    for (const q of this.L.stationColors) {
+      for (const k of q) if (k >= 0 && k < FRUIT_COUNT) seen.add(k);
+    }
+    return [...seen];
+  }
+
+  private shuffleInPlace(arr: number[]) {
+    for (let i = arr.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+  }
+
+  /**
+   * Mix urgent crate colors with the full level palette so the field feels busy but stays fair.
+   * At least 4–5 picks are colors active crates still need; the rest are any color from crate queues.
+   */
+  private buildRefillPool(batch: number): number[] {
+    const L = this.L;
+    const mask = this.s.mask;
+    const need: number[] = Array(FRUIT_COUNT).fill(0);
+    for (let i = 0; i < L.stationCell.length; i++) {
+      const k = activeColor(L, this.s, i);
+      if (k >= 0) need[k] += CRATE_CAP - this.got(i);
+    }
+    for (const c of this.s.cars) if (c >= 0 && c < FRUIT_COUNT) need[c]--;
+    for (let i = 0; i < L.fruitColor.length; i++) if (mask & (1 << i)) need[L.fruitColor[i]]--;
+
+    const needPool: number[] = [];
+    need.forEach((n, k) => {
+      for (let j = 0; j < n; j++) needPool.push(k);
+    });
+    const levelColors = this.levelCrateColors();
+    if (!needPool.length && !levelColors.length) return [];
+
+    this.shuffleInPlace(needPool);
+    const urgentWant = needPool.length
+      ? Math.min(
+          needPool.length,
+          MIN_URGENT_FIELD_FRUIT + Math.floor(Math.random() * (MAX_URGENT_FIELD_FRUIT - MIN_URGENT_FIELD_FRUIT + 1)),
+        )
+      : 0;
+    const urgent = Math.min(batch, urgentWant);
+    const pool = needPool.slice(0, urgent);
+
+    while (pool.length < batch) {
+      if (levelColors.length) {
+        pool.push(levelColors[Math.floor(Math.random() * levelColors.length)]);
+      } else if (needPool.length) {
+        pool.push(needPool[pool.length % needPool.length]);
+      } else break;
+    }
+    this.shuffleInPlace(pool);
+    return pool.slice(0, batch);
+  }
+
   /**
    * New fruit appears on the field in batches of at least 10. A batch is added when the field is empty
-   * (a regeneration), and at the start of a level if it has fewer than 10 fruit. Only fruit the crates still
-   * need are added, so every crate ends up exactly full.
+   * (a regeneration), and at the start of a level if it has fewer than 10 fruit.
    */
   private refill(start = false) {
     const L = this.L;
     const mask = this.s.mask;
     const on = popcount(mask);
     if (start ? on >= MIN_FIELD_FRUIT : on !== 0) return;
-
-    // Fruit each color still needs to arrive: crate space left, minus fruit already on the field.
-    const need: number[] = Array(8).fill(0);
-    for (let i = 0; i < L.stationCell.length; i++) {
-      const k = activeColor(L, this.s, i);
-      if (k >= 0) need[k] += CRATE_CAP - this.got(i);
-    }
-    for (const c of this.s.cars) need[c]--;
-    for (let i = 0; i < L.fruitColor.length; i++) if (mask & (1 << i)) need[L.fruitColor[i]]--;
-    const pool: number[] = [];
-    need.forEach((n, k) => {
-      for (let j = 0; j < n; j++) pool.push(k);
-    });
-    if (!pool.length) return;
-    for (let i = pool.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [pool[i], pool[j]] = [pool[j], pool[i]];
-    }
 
     // Only cells the train can reach over open road, so new fruit is never stuck behind a board.
     const reach = new Uint8Array(L.cols * L.rows);
@@ -1496,8 +1925,10 @@ export class SnackyEngine {
       [free[i], free[j]] = [free[j], free[i]];
     }
 
-    // A batch is 10 to 14 fruit (topped up to 10 at the start).
-    const batch = Math.min(pool.length, free.length, Math.max(MIN_FIELD_FRUIT - on, MIN_FIELD_FRUIT + Math.floor(Math.random() * 5)));
+    const batchTarget = Math.max(MIN_FIELD_FRUIT - on, MIN_FIELD_FRUIT + Math.floor(Math.random() * 5));
+    const pool = this.buildRefillPool(Math.min(batchTarget, free.length));
+    if (!pool.length) return;
+    const batch = Math.min(pool.length, free.length, batchTarget);
     if (batch <= 0) return;
 
     if (!start) {
@@ -1506,6 +1937,7 @@ export class SnackyEngine {
       L.fruitColor.length = 0;
     }
     let newMask = start ? mask : 0;
+    const spawnFrom = L.fruitColor.length;
     for (let i = 0; i < batch; i++) {
       const idx = L.fruitColor.length;
       if (idx >= 31) break;
@@ -1515,6 +1947,7 @@ export class SnackyEngine {
       if (!start) this.burst(free[i], [PALETTE[pool[i]].fill, "#fff"], 6);
     }
     this.s = { ...this.s, mask: newMask };
+    if (!start && batch > 0) this.primeFruitSpawn(spawnFrom);
     this.tone(880, 0.1, "triangle", 0.04, 1180);
   }
 
@@ -1664,20 +2097,18 @@ export class SnackyEngine {
     const { ctx, cs } = this;
     const cur = this.path(this.s);
     const L = cur.length;
-    // While sliding, blend from the previous cell to the current one. At rest the train is exactly on its cells,
-    // so a stop on a dot draws the head on the dot rather than one cell back.
-    let f = 1;
-    if (this.sliding) {
-      f = clamp(this.acc / this.moveDur, 0, 1);
-      // Slowing into a stop: ease out so the head decelerates onto the dot.
-      if (this.moveEase) f = 1 - (1 - f) * (1 - f);
-    }
+    const headT = this.headSlideT();
     const vis: { x: number; y: number }[] = [];
     for (let i = 0; i < L; i++) {
+      const fi = i === 0 ? headT : this.segmentSlideT(i, headT);
       const to = this.center(cur[i]);
       const oldCell = this.prevPath[Math.min(i, this.prevPath.length - 1)];
       const from = this.center(oldCell);
-      vis.push({ x: from.x + (to.x - from.x) * f, y: from.y + (to.y - from.y) * f });
+      const arc = pass === "over" ? this.bridgeArcDy(cur[i], fi) : 0;
+      vis.push({
+        x: from.x + (to.x - from.x) * fi,
+        y: from.y + (to.y - from.y) * fi + arc,
+      });
     }
     this.headPos = vis[0];
     const crashing = this.phase === "crashing" || this.phase === "crashed";
@@ -1761,7 +2192,9 @@ export class SnackyEngine {
     // Each car is a fruit the snake has swallowed, riding on its back. Tail first, so cars nearer the head draw on top.
     for (let i = L - 1; i >= 1; i--) {
       if (under[i] !== drawing) continue;
-      this.fruitBall(vis[i].x, vis[i].y, cs * FRUIT_RADIUS, cars[i - 1], true);
+      const pulse = this.carPulse[i - 1] ?? 0;
+      const ps = pulse > 0 ? 1 + 0.28 * Math.sin((1 - pulse / 0.4) * Math.PI) : 1;
+      this.fruitBall(vis[i].x, vis[i].y, cs * FRUIT_RADIUS * ps, cars[i - 1], true);
     }
 
     if (under[0] !== drawing) return;
@@ -1793,8 +2226,17 @@ export class SnackyEngine {
     ctx.save();
     ctx.translate(hv.x, hv.y);
     ctx.rotate(Math.atan2(fy, fx));
-    // Squash the head across the snake so it is the same width as the body. Length is unchanged.
-    ctx.scale(1, (cs * FRUIT_RADIUS * 2) / (cs * 0.96));
+    let along = 1;
+    let across = (cs * FRUIT_RADIUS * 2) / (cs * 0.96);
+    if (this.impactSquash > 0) {
+      const u = this.impactSquash / IMPACT_SQUASH;
+      along = 1 - 0.26 * u;
+      across *= 1 + 0.22 * u;
+    } else if (this.sliding) {
+      along = 1.17;
+      across *= 0.9;
+    }
+    ctx.scale(along, across);
     const headPath = (grow: number) => {
       ctx.beginPath();
       ctx.moveTo(cs * (0.52 + grow), 0);
@@ -1913,6 +2355,11 @@ export class SnackyEngine {
       const m = this.shake * 12;
       ctx.translate(rand(-m, m), rand(-m, m));
     }
+    if (this.impactSquash > 0) {
+      const u = this.impactSquash / IMPACT_SQUASH;
+      const nudge = cs * 0.07 * u * (this.dir === 2 ? 1 : this.dir === 0 ? -1 : 0.35);
+      ctx.translate(0, nudge);
+    }
 
     this.drawGrass();
     this.drawRoads();
@@ -1924,9 +2371,11 @@ export class SnackyEngine {
     for (let c = 0; c < cols * rows; c++) {
       const fi = fruitIdx[c];
       if (fi < 0 || !(this.s.mask & (1 << fi))) continue;
+      const pop = this.fruitPopScale(fi);
+      if (pop < 0.05) continue;
       const p = this.center(c);
       const bob = Math.sin(this.t * 4 + c) * cs * 0.03;
-      this.fruitBall(p.x, p.y + bob, cs * FRUIT_RADIUS, this.L.fruitColor[fi], true);
+      this.fruitBall(p.x, p.y + bob, cs * FRUIT_RADIUS * pop, this.L.fruitColor[fi], true);
     }
     // One crate per station, showing the color it is on now. A finished station is left as bare grass.
     for (let i = 0; i < this.L.stationCell.length; i++) {
@@ -2000,6 +2449,12 @@ export class SnackyEngine {
     ctx.textBaseline = "middle";
     ctx.font = `900 ${clamp(W * 0.04, 13, 18)}px ${FONT}`;
     ctx.fillText(`Level ${n}`, W / 2, by + 15);
+    const badge = levelBadge(n);
+    if (badge) {
+      ctx.font = `900 ${clamp(W * 0.028, 9, 12)}px ${FONT}`;
+      ctx.fillStyle = n >= 30 ? "#ff5d5d" : "#e85d2b";
+      ctx.fillText(badge, W / 2, by + 28);
+    }
 
     const barY = by + 42;
     const barX = W * 0.14;
@@ -2047,10 +2502,21 @@ export class SnackyEngine {
       ctx.font = `900 ${clamp(W * 0.1, 30, 52)}px ${FONT}`;
       ctx.strokeText(`Level ${n}`, W / 2, H * 0.5);
       ctx.fillText(`Level ${n}`, W / 2, H * 0.5);
+      const badge = levelBadge(n);
+      if (badge) {
+        ctx.font = `900 ${clamp(W * 0.065, 18, 28)}px ${FONT}`;
+        ctx.fillStyle = "#ffd54a";
+        ctx.strokeStyle = "#a63a20";
+        ctx.lineWidth = 4;
+        ctx.strokeText(badge, W / 2, H * 0.5 + 44);
+        ctx.fillText(badge, W / 2, H * 0.5 + 44);
+      }
       ctx.lineWidth = 5;
       ctx.font = `700 ${clamp(W * 0.04, 13, 17)}px ${FONT}`;
-      ctx.strokeText("Match each fruit to its crate color", W / 2, H * 0.5 + 40);
-      ctx.fillText("Match each fruit to its crate color", W / 2, H * 0.5 + 40);
+      ctx.fillStyle = "#fff";
+      ctx.strokeStyle = "rgba(20,20,40,0.7)";
+      ctx.strokeText("Match each fruit to its crate color", W / 2, H * 0.5 + (badge ? 78 : 40));
+      ctx.fillText("Match each fruit to its crate color", W / 2, H * 0.5 + (badge ? 78 : 40));
       ctx.restore();
     }
   }

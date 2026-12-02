@@ -3,10 +3,13 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BOARD_COST, SnackyEngine, useMaze, type Phase, type Summary } from "@/lib/snacky/engine";
+import { haptic, loadHapticsEnabled, setHapticsEnabled } from "@/lib/snacky/haptics";
+import { levelBadge } from "@/lib/snacky/juice";
 import { FIRST_GIFT_GOAL, GIFT_MAX, GIFT_STEP, boosterAt, earnStars, legacyMeter, openGift, totalStars, type Booster, type Earned } from "@/lib/snacky/rewards";
+import FruitCatalog from "./FruitCatalog";
 import StarMeter from "./StarMeter";
 
-type View = Phase | "levels";
+type View = Phase | "levels" | "fruits";
 
 interface Progress {
   unlocked: number;
@@ -129,6 +132,7 @@ export default function SnackyGame() {
   const [summary, setSummary] = useState<Summary>(EMPTY_SUMMARY);
   const [progress, setProgress] = useState<Progress>(EMPTY);
   const [muted, setMuted] = useState(false);
+  const [haptics, setHaptics] = useState(true);
   const [undoLeft, setUndoLeft] = useState(0);
   /** What the level just cleared paid out, shown on the cleared screen. */
   const [reward, setReward] = useState<Earned | null>(null);
@@ -159,6 +163,8 @@ export default function SnackyGame() {
     const loaded = loadProgress();
     progressRef.current = loaded;
     setProgress(loaded);
+    const hapticsOn = loadHapticsEnabled();
+    setHaptics(hapticsOn);
 
     useMaze(standardMaze() ? "standard" : "complex");
     const engine = new SnackyEngine(canvas, (phase, s) => {
@@ -199,6 +205,11 @@ export default function SnackyGame() {
     engineRef.current = engine;
     engine.setUndoListener(setUndoLeft);
     engine.setMagnetListener(setMagnetLeft);
+    engine.setBonusCoinListener((n) => {
+      if (n <= 0) return;
+      const p = progressRef.current;
+      updateProgress({ ...p, coins: p.coins + n });
+    });
 
     // Measure the canvas itself: on iPhone it is inset below the notch and above the home bar.
     // Read the notch height from CSS so the HUD clears it on iPhone.
@@ -425,6 +436,15 @@ export default function SnackyGame() {
     });
   };
 
+  const toggleHaptics = () => {
+    setHaptics((on) => {
+      const next = !on;
+      setHapticsEnabled(next);
+      if (next) haptic("tap");
+      return next;
+    });
+  };
+
   const levelCount = Math.max(12, Math.ceil((progress.unlocked + 3) / 4) * 4);
   const starTotal = totalStars(progress.stars);
   const nextBooster: Booster = boosterAt(progress.gifts + 1);
@@ -443,6 +463,9 @@ export default function SnackyGame() {
 
         {(view === "playing" || view === "paused") && (
           <div className="sd-topbtns">
+            <button className="sd-icon" onClick={toggleHaptics} aria-label={haptics ? "Turn vibration off" : "Turn vibration on"}>
+              {haptics ? "📳" : "📴"}
+            </button>
             <button className="sd-icon" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"}>
               {muted ? "🔇" : "🔊"}
             </button>
@@ -494,6 +517,9 @@ export default function SnackyGame() {
             <button className="sd-btn" onClick={() => setView("levels")}>
               Levels
             </button>
+            <button className="sd-btn" onClick={() => setView("fruits")}>
+              Fruit guide
+            </button>
             <div className="sd-stats">
               <span>🪙 {progress.coins}</span>
               <span>🍎 {progress.eaten} eaten</span>
@@ -507,11 +533,18 @@ export default function SnackyGame() {
               <br />
               Tap a wooden board to remove it for {BOARD_COST} 🪙
             </p>
-            <button className="sd-icon sd-mute" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"}>
-              {muted ? "🔇" : "🔊"}
-            </button>
+            <div className="sd-menu-tools">
+              <button className="sd-icon" onClick={toggleHaptics} aria-label={haptics ? "Turn vibration off" : "Turn vibration on"}>
+                {haptics ? "📳" : "📴"}
+              </button>
+              <button className="sd-icon" onClick={toggleMute} aria-label={muted ? "Unmute" : "Mute"}>
+                {muted ? "🔇" : "🔊"}
+              </button>
+            </div>
           </div>
         )}
+
+        {view === "fruits" && <FruitCatalog onClose={toMenu} />}
 
         {view === "levels" && (
           <div className="sd-overlay sd-overlay--top">
@@ -574,8 +607,15 @@ export default function SnackyGame() {
         )}
 
         {view === "complete" && (
-          <div className="sd-overlay sd-overlay--dim">
+          <div className="sd-overlay sd-overlay--dim sd-overlay--unlock">
+            <div className="sd-unlock-rays" aria-hidden />
+            <div className="sd-unlock-confetti" aria-hidden />
+            <p className="sd-unlock-kicker">UNLOCKED!</p>
             <h2 className="sd-h2">Level {summary.level} cleared!</h2>
+            {(() => {
+              const badge = levelBadge(summary.level);
+              return badge ? <p className="sd-unlock-badge">{badge}</p> : null;
+            })()}
             <Stars n={summary.stars} />
             <p className="sd-sub">
               🍎 {summary.eaten}/{summary.total} · 🧺 {summary.delivered} delivered
