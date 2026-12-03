@@ -1,0 +1,16 @@
+---
+description: Push main and verify Vercel deploy after Snacky/games fixes
+alwaysApply: true
+---
+
+# Auto push & deploy (`games` repo)
+
+After completing substantive fixes or features in this repository:
+
+1. Ensure `npm run build` passes (run render tests when touching `lib/snacky/`).
+2. Commit with a clear message when the user asked for changes (do not commit unrelated work).
+3. **Push** `main` to `origin` (`git push origin main`).
+4. **Deploy**: This repo uses **GitHub → Vercel** integration. Do not rely on local `vercel login` unless the user asks for a CLI deploy. Confirm deploy via `gh api repos/shaguntvlover/games/commits/HEAD/status` or the Vercel status on the commit.
+5. Report the live URL: **https://games-sand-tau.vercel.app** (Snacky: `/snacky`).
+
+If push or deploy fails, say what failed and what the user should do next (e.g. approve push, reconnect Vercel).
