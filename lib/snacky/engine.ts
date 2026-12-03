@@ -173,7 +173,7 @@ export class SnackyEngine {
   private slideDebugLast = "";
   private renderDebugLast = "";
   /** One slideTrainDraw per render frame (under + over passes share it). */
-  private slideDrawCache: ReturnType<typeof SnackyEngine.prototype.slideTrainVis> | undefined;
+  private slideDrawCache: ReturnType<typeof SnackyEngine.prototype.buildVisualTrain> | undefined;
   private slideDrawCacheKey = "";
   /** Bumped each slide so acc=0 cache never leaks across swipes. */
   private slideSeq = 0;
@@ -181,6 +181,16 @@ export class SnackyEngine {
   private renderFrame = 0;
   private lastSteer = -1;
   private renderFlags: RenderDebugFlags = readRenderDebugFlags();
+  /** Latest arc-length body spacing metrics (geometry diagnostics). */
+  private lastVisualGeometry = {
+    expectedLen: 0,
+    actualLen: 0,
+    pitch: 0,
+    maxSpacingDev: 0,
+    headArc: 0,
+    tailArc: 0,
+    spacings: [] as number[],
+  };
   private lastDrawPlan: {
     pass: "under" | "over";
     plan: ReturnType<typeof SnackyEngine.prototype.planTrainDraw>;
@@ -759,31 +769,87 @@ export class SnackyEngine {
     return bi < st.cars.length ? st.cars[bi]! : -1;
   }
 
-  /** Longest contiguous train drawable at u (each part uses its own lag time; no gameplay-only tail inflation). */
-  private slideTrainPartCount(u: number): number {
-    if (!this.slideStart) return this.path(this.s).length;
-    const live = this.path(this.s);
-    const n = this.slideSteps.length;
-    let cap = this.path(this.slideStart).length;
-    for (const step of this.slideSteps) cap = Math.max(cap, this.path(step.state).length);
-    cap = Math.max(cap, live.length);
-    let len = 0;
-    for (let i = 0; i < cap; i++) {
-      const partU = u - i * SEG_LAG;
-      const queryU = partU <= 0 ? 0 : partU;
-      let road = this.resolvedTrainRoad(i, queryU, u);
-      if (road < 0) {
-        if (i < live.length) road = live[i]!;
-        else if (this.slideStart && i < this.path(this.slideStart).length) road = this.path(this.slideStart)[i]!;
-      }
-      if (road < 0) break;
-      len = i + 1;
+  private polylineCumulative(pts: { x: number; y: number }[]): number[] {
+    const cum = [0];
+    for (let i = 1; i < pts.length; i++) {
+      const dx = pts[i]!.x - pts[i - 1]!.x;
+      const dy = pts[i]!.y - pts[i - 1]!.y;
+      cum.push(cum[i - 1]! + Math.hypot(dx, dy));
     }
-    if (live.length && len < live.length) return live.length;
-    return len;
+    return cum;
   }
 
-  private slideTrainVis(): {
+  /** Position at arc length `dist` along a polyline (tail → head). */
+  private sampleArc(pts: { x: number; y: number }[], cum: number[], dist: number): { x: number; y: number } {
+    if (!pts.length) return { x: 0, y: 0 };
+    if (dist <= 0) return { x: pts[0]!.x, y: pts[0]!.y };
+    const end = cum[cum.length - 1]!;
+    if (dist >= end) return { x: pts[pts.length - 1]!.x, y: pts[pts.length - 1]!.y };
+    let lo = 0;
+    let hi = cum.length - 1;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid]! <= dist) lo = mid;
+      else hi = mid;
+    }
+    const seg = cum[hi]! - cum[lo]!;
+    const u = seg > 1e-6 ? (dist - cum[lo]!) / seg : 0;
+    const a = pts[lo]!;
+    const b = pts[hi]!;
+    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u };
+  }
+
+  private pushRoutePoint(pts: { x: number; y: number }[], p: { x: number; y: number }) {
+    if (!pts.length) {
+      pts.push(p);
+      return;
+    }
+    const q = pts[pts.length - 1]!;
+    if (Math.hypot(p.x - q.x, p.y - q.y) > 0.35) pts.push(p);
+  }
+
+  /**
+   * Authoritative travelled route (tail → head). Body samples fixed pitch behind head along this polyline.
+   */
+  private buildRoutePolyline(): { pts: { x: number; y: number }[]; cum: number[] } {
+    const pts: { x: number; y: number }[] = [];
+    if (this.sliding && this.slideStart && this.slideSteps.length && this.slideCells.length) {
+      const startPath = this.path(this.slideStart);
+      for (let i = startPath.length - 1; i >= 1; i--) this.pushRoutePoint(pts, this.center(startPath[i]!));
+      const n = this.slideSteps.length;
+      const f = this.headSlideT();
+      const u = Math.min(f * n, Math.max(0, n - 1e-9));
+      const seg = Math.min(Math.floor(u), Math.max(0, this.slideCells.length - 2));
+      const lt = u - seg;
+      const t = this.moveEase ? this.easeOut(lt) : this.easeInOut(lt);
+      for (let s = 1; s <= seg; s++) this.pushRoutePoint(pts, this.center(this.slideCells[s]!));
+      const cellA = this.slideCells[seg]!;
+      const cellB = this.slideCells[seg + 1] ?? cellA;
+      this.pushRoutePoint(pts, this.lerpTrack(cellA, cellB, t));
+    } else {
+      const cur = this.path(this.s);
+      const headT = this.headSlideT();
+      if (headT < 1 - 1e-4 && this.prevPath.length) {
+        const prev = this.prevPath;
+        for (let i = prev.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(prev[i]!));
+        this.pushRoutePoint(pts, this.lerpTrack(prev[0] ?? cur[0]!, cur[0]!, headT));
+      } else {
+        for (let i = cur.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(cur[i]!));
+      }
+    }
+    if (pts.length < 2) {
+      const fallback = this.path(this.sliding && this.slideStart ? this.slideStart : this.s);
+      for (let i = fallback.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(fallback[i]!));
+    }
+    const cum = this.polylineCumulative(pts);
+    return { pts, cum };
+  }
+
+  /**
+   * One visual path per frame: head on route tip, each segment `pitch` behind on the same polyline.
+   * Gameplay path(this.s) fixes part count; fruit colors from logical cars only.
+   */
+  private buildVisualTrain(): {
     vis: { x: number; y: number }[];
     /** Road tile each part occupies (from gameplay state, not animation endpoints). */
     path: number[];
@@ -794,16 +860,29 @@ export class SnackyEngine {
     carByPart: number[];
     dir: number;
   } | null {
-    if (!this.sliding || !this.slideStart || !this.slideSteps.length) return null;
-    this.syncSlideToAnimation();
-    const f = this.headSlideT();
-    const n = this.slideSteps.length;
-    const u = Math.min(f * n, Math.max(0, n - 1e-9));
+    if (this.sliding) this.syncSlideToAnimation();
+    const logical = this.path(this.s);
+    const N = logical.length;
+    if (N < 1) return null;
 
-    const headSeg = Math.min(Math.floor(u), n - 1);
-    const dir = this.slideDirs[headSeg] ?? this.dir;
-    const len = this.slideTrainPartCount(u);
-    if (len < 1) return null;
+    let { pts, cum } = this.buildRoutePolyline();
+    if (!pts.length) return null;
+
+    const pitch = this.cs;
+    const needLen = Math.max(0, (N - 1) * pitch);
+    let headArc = cum[cum.length - 1]!;
+    if (headArc < needLen && pts.length >= 2) {
+      const extra = needLen - headArc;
+      const a = pts[0]!;
+      const b = pts[1]!;
+      const dx = a.x - b.x;
+      const dy = a.y - b.y;
+      const len = Math.hypot(dx, dy) || 1;
+      pts = [{ x: a.x + (dx / len) * extra, y: a.y + (dy / len) * extra }, ...pts];
+      cum = this.polylineCumulative(pts);
+      headArc = cum[cum.length - 1]!;
+    }
+    const tailArc = Math.max(0, headArc - (N - 1) * pitch);
 
     const vis: { x: number; y: number }[] = [];
     const path: number[] = [];
@@ -811,128 +890,72 @@ export class SnackyEngine {
     const linkA: number[] = [];
     const linkB: number[] = [];
     const carByPart: number[] = [];
-    const partLo: number[] = [];
-    const partHi: number[] = [];
+    const spacings: number[] = [];
+    let maxSpacingDev = 0;
 
-    const partUs: number[] = [];
-    for (let i = 0; i < len; i++) {
-      const partU = u - i * SEG_LAG;
-      partUs.push(partU);
-      const queryU = partU <= 0 ? 0 : partU;
-      let road = this.resolvedTrainRoad(i, queryU, u);
-      if (road < 0) {
-        const live = this.path(this.s);
-        if (i < live.length) road = live[i]!;
-        else if (this.slideStart && i < this.path(this.slideStart).length) road = this.path(this.slideStart)[i]!;
-      }
-      if (road < 0) break;
-      path[i] = road;
-      carByPart[i] = this.carForSegment(i, queryU);
-
-      if (i === 0) {
-        const seg = Math.min(Math.floor(u), n - 1);
-        const lt = u - seg;
-        const t = this.easeInOut(lt);
-        const cellA = this.slideCells[seg]!;
-        const cellB = this.slideCells[seg + 1] ?? cellA;
-        vis.push(this.lerpTrack(cellA, cellB, t));
-        te.push(t);
-        partLo[i] = cellA;
-        partHi[i] = cellB;
-        continue;
-      }
-
-      const lagRoad =
-        partU <= 0 ? this.trainRoadForPart(i, 0) : this.trainRoadForPart(i, partU);
-      if (partU <= 0 || lagRoad < 0) {
-        vis.push(this.center(road));
-        te.push(partU <= 0 ? 0 : 1);
-        partLo[i] = road;
-        partHi[i] = road;
-        continue;
-      }
-      if (partU >= n) {
-        vis.push(this.center(road));
-        te.push(1);
-        partLo[i] = road;
-        partHi[i] = road;
-        continue;
-      }
-
-      const seg = Math.min(Math.floor(partU), n - 1);
-      const lt = partU - seg;
-      const t = this.easeInOut(lt);
-      const before = seg === 0 ? this.slideStart! : this.slideSteps[seg - 1]!.state;
-      const after = this.slideSteps[seg]!.state;
-      const cb = this.trainCell(before, i);
-      const ca = this.trainCell(after, i);
-
-      if (cb >= 0 && ca >= 0 && this.cellStepDir(cb, ca) !== null) {
-        vis.push(this.lerpTrack(cb, ca, t));
-        te.push(t);
-        partLo[i] = cb;
-        partHi[i] = ca;
-      } else if (cb >= 0 && ca < 0) {
-        vis.push(this.lerpTrack(cb, cb, t));
-        te.push(t);
-        partLo[i] = cb;
-        partHi[i] = cb;
-      } else if (cb < 0 && ca >= 0) {
-        vis.push(this.lerpTrack(ca, ca, t));
-        te.push(t);
-        partLo[i] = ca;
-        partHi[i] = ca;
-      } else {
-        vis.push(this.center(road));
-        te.push(1);
-        partLo[i] = road;
-        partHi[i] = road;
+    const gp = logical;
+    for (let i = 0; i < N; i++) {
+      const p = this.sampleArc(pts, cum, headArc - i * pitch);
+      vis.push(p);
+      const at = this.cellAt(p.x, p.y);
+      path.push(at >= 0 ? at : gp[Math.min(i, gp.length - 1)]!);
+      carByPart.push(i === 0 ? -1 : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
+      if (i > 0) {
+        const d = Math.hypot(p.x - vis[i - 1]!.x, p.y - vis[i - 1]!.y);
+        spacings.push(d);
+        if (pitch > 1e-3) maxSpacingDev = Math.max(maxSpacingDev, Math.abs(d - pitch) / pitch);
       }
     }
 
-    for (let i = 1; i < path.length; i++) {
-      const [a, b] = this.slideLinkCells(i, partUs, path);
-      linkA[i] = a;
-      linkB[i] = b;
+    for (let i = 0; i < N; i++) {
+      te.push(0);
+      if (i > 0 && this.cellStepDir(path[i - 1]!, path[i]!) !== null) {
+        const c0 = this.center(path[i - 1]!);
+        const c1 = this.center(path[i]!);
+        const leg = Math.hypot(c1.x - c0.x, c1.y - c0.y) || 1;
+        const along = Math.hypot(vis[i]!.x - c0.x, vis[i]!.y - c0.y) / leg;
+        te[i] = clamp(along, 0, 1);
+      }
+    }
+
+    for (let i = 1; i < N; i++) {
+      let a = path[i - 1]!;
+      let b = path[i]!;
       if (this.cellStepDir(a, b) === null) {
-        const pairs: [number, number][] = [
-          [path[i - 1]!, path[i]!],
-          [partHi[i - 1]!, partLo[i]!],
-          [partLo[i - 1]!, partLo[i]!],
-          [partHi[i - 1]!, partHi[i]!],
-        ];
-        for (const pair of pairs) {
-          if (this.cellStepDir(pair[0], pair[1]) !== null) {
-            linkA[i] = pair[0];
-            linkB[i] = pair[1];
-            break;
-          }
+        const ca = this.cellAt(vis[i - 1]!.x, vis[i - 1]!.y);
+        const cb = this.cellAt(vis[i]!.x, vis[i]!.y);
+        if (ca >= 0 && cb >= 0 && this.cellStepDir(ca, cb) !== null) {
+          a = ca;
+          b = cb;
         }
       }
+      linkA[i] = a;
+      linkB[i] = b;
     }
 
-    return { vis, path, te, linkA, linkB, carByPart, dir };
-  }
+    let dir = this.dir;
+    if (this.sliding && this.slideSteps.length) {
+      const n = this.slideSteps.length;
+      const f = this.headSlideT();
+      const u = Math.min(f * n, Math.max(0, n - 1e-9));
+      const headSeg = Math.min(Math.floor(u), n - 1);
+      dir = this.slideDirs[headSeg] ?? this.dir;
+    } else if (gp.length > 1) {
+      const d = this.cellStepDir(gp[1]!, gp[0]!);
+      if (d !== null) dir = d;
+    }
 
-  private slideHeadOnlyFallback(): ReturnType<typeof this.slideTrainVis> {
-    const n = this.slideSteps.length;
-    const f = this.headSlideT();
-    const u = Math.min(f * n, Math.max(0, n - 1e-9));
-    const seg = Math.min(Math.floor(u), n - 1);
-    const lt = u - seg;
-    const t = this.easeInOut(lt);
-    const cellA = this.slideCells[seg] ?? this.s.head;
-    const cellB = this.slideCells[seg + 1] ?? cellA;
-    const head = this.s.head;
-    return {
-      vis: [this.lerpTrack(cellA, cellB, t)],
-      path: [head],
-      te: [t],
-      linkA: [],
-      linkB: [],
-      carByPart: [-1],
-      dir: this.slideDirs[seg] ?? this.dir,
+    this.lastVisualGeometry = {
+      expectedLen: (N - 1) * pitch,
+      actualLen: headArc - tailArc,
+      pitch,
+      maxSpacingDev,
+      headArc,
+      tailArc,
+      spacings,
     };
+
+    return { vis, path, te, linkA, linkB, carByPart, dir };
   }
 
   private segmentSlideT(i: number, headT: number) {
@@ -954,8 +977,8 @@ export class SnackyEngine {
     return [s.head, ...s.body];
   }
 
-  /** Slide visual for draw when topology + vis lengths are consistent (avoids blank train frames). */
-  private slideTrainDraw(): ReturnType<typeof this.slideTrainVis> {
+  /** Cached arc-length visual per animation tick while sliding. */
+  private slideTrainDraw(): ReturnType<typeof this.buildVisualTrain> {
     if (!this.sliding) {
       this.slideDrawCache = undefined;
       this.slideDrawCacheKey = "";
@@ -966,15 +989,8 @@ export class SnackyEngine {
       const c = this.slideDrawCache;
       if (c && c.path.length >= 1 && c.vis.length >= 1) return c;
     }
-    let slide = this.slideTrainVis();
-    if (!slide && this.slideStart && this.slideSteps.length) {
-      slide = this.slideHeadOnlyFallback();
-    }
+    const slide = this.buildVisualTrain();
     this.slideDrawCacheKey = key;
-    if (!slide || slide.path.length < 1 || slide.vis.length < 1) {
-      this.slideDrawCache = slide;
-      return slide;
-    }
     this.slideDrawCache = slide;
     return slide;
   }
@@ -2947,36 +2963,29 @@ export class SnackyEngine {
   private planTrainDraw(pass: "under" | "over", flags: RenderDebugFlags) {
     const logicalPath = this.path(this.s);
     const headT = this.headSlideT();
-    let slide = this.sliding ? this.slideTrainDraw() : null;
-  let visMode: TrainDrawPlanSnapshot["slidingVisMode"] = "idle";
+    let visMode: TrainDrawPlanSnapshot["slidingVisMode"] = "idle";
+    let slide: ReturnType<typeof this.buildVisualTrain> = null;
+    if (!flags.rawGeometry && !flags.noInterp) {
+      slide = this.sliding ? this.slideTrainDraw() : this.buildVisualTrain();
+      if (!slide) slide = this.buildVisualTrain();
+    }
     let cur = logicalPath;
     let vis: { x: number; y: number }[];
     let drawDir = this.dir;
-    if (flags.rawGeometry) slide = null;
-    if (!slide && this.sliding && this.slideStart && this.slideSteps.length) {
-      slide = this.slideTrainVis() ?? this.slideHeadOnlyFallback();
-      visMode = slide ? "slide" : "fallback";
-    }
     if (slide) {
-      visMode = "slide";
-      const parts = Math.min(slide.path.length, slide.vis.length);
-      cur = slide.path.slice(0, parts);
-      vis = slide.vis.slice(0, parts).map((v, i) => ({
+      visMode = this.sliding ? "slide" : "idle";
+      cur = slide.path;
+      vis = slide.vis.map((v, i) => ({
         x: v.x,
         y: v.y + (pass === "over" ? this.bridgeArcDy(slide.path[i]!, slide.te[i]!) : 0),
       }));
       drawDir = slide.dir;
     } else {
       cur = logicalPath;
-      vis = this.idleTrainVis(cur, headT, pass, flags.noInterp);
-    }
-    let L = cur.length;
-    if (L < 1 && logicalPath.length >= 1) {
-      visMode = "fallback";
-      cur = logicalPath;
-      L = cur.length;
       vis = cur.map((c) => this.center(c));
+      visMode = "fallback";
     }
+    const L = cur.length;
     const topo = this.trainTopoPath(slide, cur).slice(0, L);
     const under = cur.map((_, i) => this.isUnder(cur, i, slide, vis));
     const drawing = pass === "under";
@@ -3030,6 +3039,9 @@ export class SnackyEngine {
       headT,
       missedLinks,
       linkAccounting,
+      maxSpacingDev: this.lastVisualGeometry.maxSpacingDev,
+      expectedVisualLen: this.lastVisualGeometry.expectedLen,
+      actualVisualLen: this.lastVisualGeometry.actualLen,
     };
   }
 
@@ -3081,10 +3093,6 @@ export class SnackyEngine {
       if (resolved) return resolved;
       return [cur[i - 1]!, cur[i]!];
     };
-    if (plan.drawable < 1 && this.phase === "playing" && !this.renderFlags.rawGeometry) {
-      this.drawTrainFallbackLogical(pass);
-      return;
-    }
     if (pass === "over" && this.sliding) {
       this.logRenderDebug(slide, L, vis.length, links.length, under);
     }
@@ -3164,11 +3172,10 @@ export class SnackyEngine {
       if (k < 0) continue;
       const pulse = this.carPulse[i - 1] ?? 0;
       const ps = pulse > 0 ? 1 + 0.28 * Math.sin((1 - pulse / 0.4) * Math.PI) : 1;
-      const [fca, fcb] = linkCell(i);
-      const fp =
-        slide && this.cellStepDir(fca, fcb) !== null
-          ? this.linkMidpoint(vis, fca, fcb, i)
-          : vis[i]!;
+      const fp = {
+        x: (vis[i - 1]!.x + vis[i]!.x) / 2,
+        y: (vis[i - 1]!.y + vis[i]!.y) / 2,
+      };
       this.fruitBall(fp.x, fp.y, cs * FRUIT_RADIUS * ps, k, true);
     }
 
@@ -3208,9 +3215,6 @@ export class SnackyEngine {
       const u = this.impactSquash / IMPACT_SQUASH;
       along = 1 - 0.26 * u;
       across *= 1 + 0.22 * u;
-    } else if (this.sliding) {
-      along = 1.17;
-      across *= 0.9;
     }
     ctx.scale(along, across);
     const headPath = (grow: number) => {
@@ -3373,6 +3377,9 @@ export class SnackyEngine {
         !under.links.includes(1),
       topoVisMismatch: over.linkAccounting.topoVisMismatch,
       unaccountedLinks: unaccounted,
+      maxSpacingDev: over.maxSpacingDev,
+      expectedVisualLen: over.expectedVisualLen,
+      actualVisualLen: over.actualVisualLen,
     };
     this.renderDiag.ring(snapshot);
     const fail = this.renderDiag.detectAndCapture(snapshot, this.renderFlags);

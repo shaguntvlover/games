@@ -80,6 +80,9 @@ function collectFailures(
   if (over.headOnPass && over.L > 1 && !over.links.includes(1) && !under.links.includes(1)) {
     return `L${sample.level} ${sample.label} headBodyGap`;
   }
+  if ((over as { maxSpacingDev?: number }).maxSpacingDev! > 0.35) {
+    return `L${sample.level} ${sample.label} stretch dev=${(over as { maxSpacingDev?: number }).maxSpacingDev!.toFixed(3)}`;
+  }
   const accounted = new Set([...over.links, ...under.links]);
   for (let i = 1; i < over.L; i++) {
     if (over.missedLinks.includes(i)) continue;
@@ -119,17 +122,19 @@ async function main() {
       (engine as unknown as { slideCells: number[] }).slideCells = [s.head, ...trace.steps.map((x) => x.state.head)];
       (engine as unknown as { sliding: boolean }).sliding = true;
       (engine as unknown as { slideApplied: number }).slideApplied = 0;
+      const slideBegin = copyState(s);
       const n = trace.steps.length;
       const segs = Math.max(1, (engine as unknown as { slideCells: number[] }).slideCells.length - 1);
       const moveDur = 0.5 * segs;
       (engine as unknown as { moveDur: number }).moveDur = moveDur;
 
-      for (const frac of [0.01, 0.1, 0.25, 0.5, 0.75, 0.99]) {
+      for (const frac of [0, 0.1, 0.25, 0.5, 0.75, 0.9, 1]) {
         (engine as unknown as { acc: number }).acc = moveDur * frac;
         const u = frac * n;
+        const stepIdx = Math.floor(u);
         (engine as unknown as { s: typeof s }).s =
-          trace.steps[Math.min(Math.floor(u), n - 1)]?.state ?? copyState(trace.final);
-        (engine as unknown as { slideApplied: number }).slideApplied = Math.floor(u);
+          frac <= 0 ? copyState(slideBegin) : copyState(trace.steps[Math.min(stepIdx, n - 1)]!.state);
+        (engine as unknown as { slideApplied: number }).slideApplied = stepIdx;
         samples++;
         const err = collectFailures(engine, {
           level: li,

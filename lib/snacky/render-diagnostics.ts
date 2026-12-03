@@ -34,6 +34,9 @@ export interface TrainDrawPlanSnapshot {
   headBodyGap: boolean;
   topoVisMismatch: number;
   unaccountedLinks: number;
+  maxSpacingDev: number;
+  expectedVisualLen: number;
+  actualVisualLen: number;
 }
 
 export interface RenderFailureRecord extends TrainDrawPlanSnapshot {
@@ -76,7 +79,8 @@ export class RenderDiagnostics {
       snapshot.phase === "playing" &&
       (snapshot.headBodyGap ||
         snapshot.missedLinks.length > 0 ||
-        snapshot.unaccountedLinks > 0);
+        snapshot.unaccountedLinks > 0 ||
+        snapshot.maxSpacingDev > 0.22);
     if (!totalFail && !partialFail) return null;
     const reason = totalFail
       ? snapshot.sliding && snapshot.visLen < 1
@@ -86,11 +90,13 @@ export class RenderDiagnostics {
             !snapshot.headOnUnder
           ? "no_links_and_no_head"
           : "zero_drawable_geometry"
-      : snapshot.headBodyGap
-        ? "head_disconnected_from_body"
-        : snapshot.unaccountedLinks > 0
-          ? "unaccounted_body_links"
-          : "missed_link_topology";
+      : snapshot.maxSpacingDev > 0.22
+        ? "body_spacing_stretch"
+        : snapshot.headBodyGap
+          ? "head_disconnected_from_body"
+          : snapshot.unaccountedLinks > 0
+            ? "unaccounted_body_links"
+            : "missed_link_topology";
     if (!this.failure) {
       this.failure = { ...snapshot, reason, capturedAt: Date.now() };
       if (typeof localStorage !== "undefined") {
