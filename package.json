@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test:render-plan": "tsx scripts/test-snacky-render.mts",
+    "test:e2e": "playwright test",
+    "test:e2e:visual": "playwright test tests/e2e/snacky-visual.spec.ts"
   },
   "dependencies": {
     "next": "16.4.6",
@@ -13,9 +16,11 @@
     "react-dom": "19.3.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.51.0",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "tsx": "^4.23.0",
     "typescript": "^5"
   }
 }

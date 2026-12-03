@@ -10,7 +10,8 @@
 // - Running into the train's own body is a crash. A swipe that would do that is not a legal move.
 //   Exception: on a bridge, travel along the deck goes over and travel across it goes under.
 //   Only two parts of the train on the same level collide.
-// - Gates are one-way. A gate lets the train through only in its open direction. Passing through flips it.
+// - Gates highlight a prefered direction but allow the cross-axis both ways at junctions (straight or turn).
+//   Moving with the arrow flips the gate for the return trip along that axis.
 // - Fruit is picked up on the way and joins the END of the train.
 // - Win: no fruit on the board and an empty train.
 
@@ -78,19 +79,22 @@ export interface State {
   dl: number;
 }
 
-/** Junctions (three or more open neighbours) get a dot, except bridges. Call again after a board is removed. */
+function openDegree(L: Level, x: number, y: number, open: (x: number, y: number) => boolean): number {
+  let k = 0;
+  for (let d = 0; d < 4; d++) if (open(x + DX[d], y + DY[d])) k++;
+  return k;
+}
+
+/** Junction dots only (3+ open exits). Corners and straights never get dots — crate markers are drawn separately. */
 export function computeDots(L: Level) {
   const { cols, rows, wall, board, bridge, dot } = L;
   const open = (x: number, y: number) => x >= 0 && y >= 0 && x < cols && y < rows && !wall[y * cols + x] && !board[y * cols + x];
   dot.fill(0);
-  // Crossings with three or more exits are stops, except bridges: a train goes over or under a bridge without stopping.
   for (let y = 0; y < rows; y++) {
     for (let x = 0; x < cols; x++) {
       const c = y * cols + x;
       if (wall[c] || board[c] || bridge[c] >= 0) continue;
-      let k = 0;
-      for (let d = 0; d < 4; d++) if (open(x + DX[d], y + DY[d])) k++;
-      if (k >= 3) dot[c] = 1;
+      if (openDegree(L, x, y, open) >= 3) dot[c] = 1;
     }
   }
 }
@@ -203,15 +207,6 @@ export function crateBeside(L: Level, s: State, cell: number): number {
   return -1;
 }
 
-/**
- * Where a slide stops: on every junction, and on the road cell beside each crate that is still in play.
- * The game draws a dot on each of these cells, so a stop only ever happens exactly on a dot.
- */
-export function isStop(L: Level, s: State, cell: number) {
-  if (L.wall[cell] || L.board[cell]) return false;
-  return L.dot[cell] === 1 || crateBeside(L, s, cell) >= 0;
-}
-
 interface Dock {
   state: State;
   crate: number;
@@ -263,6 +258,123 @@ function dockBeside(L: Level, s: State, cell: number): Dock | null {
   return null;
 }
 
+/** Gate tile: along the arrow, or either direction across it (both sides of the chevron). Opposite the arrow stays closed. */
+export function gatePassAllowed(moveDir: number, openDir: number): boolean {
+  if (moveDir === openDir) return true;
+  return moveDir === (openDir + 1) % 4 || moveDir === (openDir + 3) % 4;
+}
+
+/** Slides end only on junction dots (never on 2-exit bends or crate lanes). */
+export function isStop(L: Level, s: State, cell: number) {
+  if (L.wall[cell] || L.board[cell] || s.head !== cell) return false;
+  if (L.bridge[cell] >= 0 || L.dot[cell] !== 1) return false;
+  const { cols, rows } = L;
+  const x = cell % cols;
+  const y = Math.floor(cell / cols);
+  const open = (nx: number, ny: number) => nx >= 0 && ny >= 0 && nx < cols && ny < rows && !L.wall[ny * cols + nx] && !L.board[ny * cols + nx];
+  return openDegree(L, x, y, open) >= 3;
+}
+
+/** Directions the head can leave `cell` from, excluding the way it entered (`backDir`). */
+export function passableDirs(L: Level, s: State, cell: number, backDir: number): number[] {
+  const { cols, rows } = L;
+  const out: number[] = [];
+  for (let d = 0; d < 4; d++) {
+    if (d === backDir) continue;
+    const x = (cell % cols) + DX[d];
+    const y = Math.floor(cell / cols) + DY[d];
+    if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
+    const next = y * cols + x;
+    if (L.wall[next] || L.board[next]) continue;
+    if (s.body.length > 0 && s.body[0] === next) continue;
+    const g = L.gateAt[next];
+    if (g >= 0) {
+      const open = (L.gateDir[g] + ((s.gf >> g) & 1) * 2) % 4;
+      if (!gatePassAllowed(d, open)) continue;
+    }
+    const fi = L.fruitIdx[next];
+    const grow = fi >= 0 && (s.mask & (1 << fi)) !== 0;
+    const n = s.body.length;
+    const dAxis = d % 2 === 1 ? 0 : 1;
+    let blocked = false;
+    for (let i = 0; i < n; i++) {
+      if (s.body[i] !== next || (i === n - 1 && !grow)) continue;
+      if (L.bridge[next] < 0) {
+        blocked = true;
+        break;
+      }
+      const prev = i === 0 ? cell : s.body[i - 1];
+      const segAxis = Math.floor(prev / cols) === Math.floor(next / cols) ? 0 : 1;
+      if (segAxis === dAxis) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) out.push(d);
+  }
+  return out;
+}
+
+/**
+ * After the head enters `cell` along `enterDir`, decide whether the slide should end.
+ * Dead ends, junction dots (2+ forward exits), and wins stop; forced corners do not.
+ */
+function shouldStopAfterStep(L: Level, s: State, cell: number, enterDir: number): boolean {
+  if (isWon(s)) return true;
+  if (L.bridge[cell] >= 0) return false;
+  const back = (enterDir + 2) % 4;
+  const exits = passableDirs(L, s, cell, back);
+  if (exits.length === 0) return true;
+  if (exits.length === 1) return false;
+  return L.dot[cell] === 1;
+}
+
+export function copyState(s: State): State {
+  return { head: s.head, body: [...s.body], cars: [...s.cars], mask: s.mask, gf: s.gf, sq: s.sq, dl: s.dl };
+}
+
+export function isRoad(L: Level, cell: number): boolean {
+  return cell >= 0 && cell < L.wall.length && L.wall[cell] === 0 && L.board[cell] === 0;
+}
+
+export function manhattanCell(a: number, b: number, cols: number): number {
+  const ca = a % cols;
+  const cb = b % cols;
+  const ra = Math.floor(a / cols);
+  const rb = Math.floor(b / cols);
+  return Math.abs(ca - cb) + Math.abs(ra - rb);
+}
+
+/** Road tile that joins two cells one step apart around a corner (manhattan 2), or null. */
+export function roadCornerBetween(L: Level, a: number, b: number): number | null {
+  const cols = L.cols;
+  if (manhattanCell(a, b, cols) !== 2) return null;
+  const ca = a % cols;
+  const cb = b % cols;
+  const ra = Math.floor(a / cols);
+  const rb = Math.floor(b / cols);
+  for (const c of [rb * cols + ca, ra * cols + cb]) {
+    if (!isRoad(L, c)) continue;
+    if (manhattanCell(a, c, cols) === 1 && manhattanCell(c, b, cols) === 1) return c;
+  }
+  return null;
+}
+
+/** Every train segment must sit on a road tile; body chain must be rook-adjacent. */
+export function assertTrainOnRoad(L: Level, s: State): void {
+  if (!isRoad(L, s.head)) throw new Error(`head off road: cell ${s.head}`);
+  const cols = L.cols;
+  let prev = s.head;
+  for (let i = 0; i < s.body.length; i++) {
+    const c = s.body[i]!;
+    if (!isRoad(L, c)) throw new Error(`body[${i}] off road: cell ${c}`);
+    if (manhattanCell(prev, c, cols) !== 1) {
+      throw new Error(`body[${i}] not adjacent to previous part: ${prev} -> ${c}`);
+    }
+    prev = c;
+  }
+}
+
 /** One cell of movement in direction d. */
 export function stepOnce(L: Level, s: State, d: number): Move {
   const { cols, rows } = L;
@@ -282,8 +394,8 @@ export function stepOnce(L: Level, s: State, d: number): Move {
   const g = L.gateAt[next];
   if (g >= 0) {
     const open = (L.gateDir[g] + ((s.gf >> g) & 1) * 2) % 4;
-    if (d !== open) return "wall";
-    gf ^= 1 << g;
+    if (!gatePassAllowed(d, open)) return "wall";
+    if (d === open) gf ^= 1 << g;
   }
 
   const fi = L.fruitIdx[next];
@@ -330,7 +442,7 @@ export function stepOnce(L: Level, s: State, d: number): Move {
   return {
     state,
     moved: true,
-    stop: isStop(L, state, next) || isWon(state),
+    stop: shouldStopAfterStep(L, state, next, d),
     ate,
     delivered: 0,
     crate: -1,
@@ -339,23 +451,52 @@ export function stepOnce(L: Level, s: State, d: number): Move {
   };
 }
 
+export type SlideTrace =
+  | { ok: true; steps: StepResult[]; dirs: number[]; final: State; stopped: boolean }
+  | { ok: false; kind: "body" | "none" };
+
+/**
+ * Trace a full swipe: auto-turns at 1-exit corners, stops at junction dots, crates, dead ends, or walls.
+ */
+export function slideWithTrace(L: Level, s: State, d: number): SlideTrace {
+  let cur = s;
+  let dir = d;
+  const steps: StepResult[] = [];
+  const dirs: number[] = [];
+  let moved = false;
+  for (let guard = 0; guard < 400; guard++) {
+    const r = stepOnce(L, cur, dir);
+    if (r === "body") return { ok: false, kind: "body" };
+    if (r === "wall") {
+      if (!moved) return { ok: false, kind: "none" };
+      break;
+    }
+    dirs.push(dir);
+    steps.push(r);
+    cur = r.state;
+    assertTrainOnRoad(L, cur);
+    if (r.moved || r.delivered > 0) moved = true;
+    if (r.stop) return { ok: true, steps, dirs, final: cur, stopped: true };
+    const back = (dir + 2) % 4;
+    const exits = passableDirs(L, cur, cur.head, back);
+    if (exits.length === 0) return { ok: true, steps, dirs, final: cur, stopped: true };
+    if (exits.length >= 2) {
+      // Choice point without auto-turn — never advance past without an explicit swipe.
+      return { ok: true, steps, dirs, final: cur, stopped: true };
+    }
+    dir = exits[0]!;
+  }
+  return moved ? { ok: true, steps, dirs, final: cur, stopped: true } : { ok: false, kind: "none" };
+}
+
 /**
  * Full swipe in direction d. The head slides until a wall, crate, gate, or dot stops it.
  * Returns null when the swipe runs into the train's own body (a crash) or nothing changes.
  */
 export function slide(L: Level, s: State, d: number): State | null {
-  let cur = s;
-  let moved = false;
-  for (let guard = 0; guard < 400; guard++) {
-    const r = stepOnce(L, cur, d);
-    if (r === "body") return null;
-    if (r === "wall") break;
-    cur = r.state;
-    // Unloading at a crate counts as a move even though the head stayed put.
-    if (r.moved || r.delivered > 0) moved = true;
-    if (r.stop) break;
-  }
-  return moved ? cur : null;
+  const t = slideWithTrace(L, s, d);
+  if (!t.ok) return null;
+  return t.final;
 }
 
 function key(s: State) {

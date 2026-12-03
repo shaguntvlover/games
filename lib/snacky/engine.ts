@@ -24,9 +24,32 @@ const CATALOG_LABELS = [
   "Golden ★",
 ];
 import { levelBadge, pickPraise } from "./juice";
-import { parseLevel, initialState, stepOnce, isStop, crateBeside, activeColor, computeDots, CRATE_FILL, DX, DY, type Level, type LevelData, type State } from "./level";
+import {
+  parseLevel,
+  initialState,
+  stepOnce,
+  slideWithTrace,
+  copyState,
+  crateBeside,
+  activeColor,
+  computeDots,
+  CRATE_FILL,
+  DX,
+  DY,
+  type Level,
+  type LevelData,
+  type State,
+  type StepResult,
+  assertTrainOnRoad,
+  roadCornerBetween,
+} from "./level";
 import levelData from "./levels.json";
 import complexData from "./levels-complex.json";
+import { readRenderDebugFlags, type RenderDebugFlags } from "./render-debug-flags";
+import {
+  RenderDiagnostics,
+  type TrainDrawPlanSnapshot,
+} from "./render-diagnostics";
 
 export type Phase = "menu" | "playing" | "paused" | "crashed" | "complete";
 type Internal = Phase | "crashing";
@@ -92,6 +115,8 @@ export const MAGNET_RADIUS = 3.5;
 /** The last cell before a stop takes this many times as long, so the train slows down onto it. */
 const STOP_SLOW = 1.4;
 const SEG_LAG = 0.11;
+/** Apply discrete slide step (pickup, mask) once animation passes this fraction of the segment. */
+const SLIDE_STEP_APPLY = 0.5;
 const SETTLE_DURATION = 0.22;
 const IMPACT_SQUASH = 0.11;
 /** A regeneration adds at least this many fruit, and a level starts with at least this many on the field. */
@@ -137,6 +162,29 @@ export class SnackyEngine {
   private moveEase = false;
   /** The move onto a stop has happened, and the train is still animating the last bit before it rests. */
   private stopping = false;
+  /** Pre-traced waypoint slide (logic runs up front; animation follows the path). */
+  private slideStart: State | null = null;
+  private slideSteps: StepResult[] = [];
+  private slideDirs: number[] = [];
+  private slideCells: number[] = [];
+  private slideEndsStop = false;
+  /** Discrete steps already applied to this.s while the slide animation is playing. */
+  private slideApplied = 0;
+  private slideDebugLast = "";
+  private renderDebugLast = "";
+  /** One slideTrainDraw per render frame (under + over passes share it). */
+  private slideDrawCache: ReturnType<typeof SnackyEngine.prototype.slideTrainVis> | undefined;
+  private slideDrawCacheKey = "";
+  /** Bumped each slide so acc=0 cache never leaks across swipes. */
+  private slideSeq = 0;
+  private renderDiag = new RenderDiagnostics();
+  private renderFrame = 0;
+  private lastSteer = -1;
+  private renderFlags: RenderDebugFlags = readRenderDebugFlags();
+  private lastDrawPlan: {
+    pass: "under" | "over";
+    plan: ReturnType<typeof SnackyEngine.prototype.planTrainDraw>;
+  } | null = null;
   /** The train came to rest with every direction blocked. */
   private stuck = false;
   /** Seconds left of a crate wobbling after fruit lands in it. */
@@ -196,6 +244,13 @@ export class SnackyEngine {
 
   // ---------- lifecycle ----------
   mount() {
+    if (typeof window !== "undefined") {
+      const w = window as unknown as Record<string, unknown>;
+      w.snackyExportRenderDiagnostics = () => this.exportRenderDiagnostics();
+      w.snackyClearRenderDiagnostics = () => this.clearRenderDiagnostics();
+      w.snackyPlanTrainDrawForTest = (pass: "under" | "over") => this.planTrainDrawForTest(pass);
+      w.snackySteer = (d: number) => this.steer(d);
+    }
     this.running = true;
     this.last = performance.now();
     const loop = (now: number) => {
@@ -281,19 +336,109 @@ export class SnackyEngine {
    */
   steer(d: number) {
     if (this.phase !== "playing") return;
-    if (!this.sliding) {
-      if (stepOnce(this.L, this.s, d) !== "wall") {
-        this.pushUndo(); // a swipe straight into a wall changes nothing, so it is not undoable
-        haptic("tap");
+    this.lastSteer = d;
+    if (!this.sliding) this.beginSlide(d);
+    else this.queued = d;
+  }
+
+  /** Pre-compute the full swipe path, then animate the head through every waypoint. */
+  private beginSlide(d: number) {
+    const trace = slideWithTrace(this.L, this.s, d);
+    if (!trace.ok) {
+      if (trace.kind === "body") this.crash();
+      return;
+    }
+    if (trace.steps.length === 0) return;
+    this.pushUndo();
+    haptic("tap");
+    this.slideStart = copyState(this.s);
+    // Frozen copies so applyStepResult / this.s never mutates the trace.
+    this.slideSteps = trace.steps.map((r) => ({ ...r, state: copyState(r.state) }));
+    this.slideDirs = trace.dirs;
+    this.slideCells = [this.s.head, ...trace.steps.map((r) => r.state.head)];
+    this.slideEndsStop = trace.stopped;
+    this.dir = trace.dirs[0] ?? d;
+    this.sliding = true;
+    this.stopping = false;
+    this.queued = -1;
+    const last = trace.steps[trace.steps.length - 1]!;
+    const pauseAtEnd = trace.stopped && (this.L.dot[trace.final.head] === 1 || last.delivered > 0);
+    this.moveEase = pauseAtEnd;
+    const segs = Math.max(1, this.slideCells.length - 1);
+    const segDur = this.interval();
+    this.moveDur = segDur * segs * (segs > 2 ? 0.78 : 1) * (pauseAtEnd ? STOP_SLOW : 1);
+    this.acc = 0;
+    this.prevPath = this.path(this.s);
+    this.slideApplied = 0;
+    this.slideSeq++;
+    this.slideDrawCache = undefined;
+    this.slideDrawCacheKey = "";
+  }
+
+  private clearSlideTrace() {
+    this.slideStart = null;
+    this.slideSteps = [];
+    this.slideDirs = [];
+    this.slideCells = [];
+    this.slideEndsStop = false;
+    this.slideApplied = 0;
+    this.slideDebugLast = "";
+    this.slideDrawCache = undefined;
+    this.slideDrawCacheKey = "";
+  }
+
+  /**
+   * Apply traced steps in lockstep with animation so mask/cars/field fruit match the head sweep.
+   */
+  private syncSlideToAnimation() {
+    if (!this.sliding || !this.slideStart || !this.slideSteps.length) return;
+    const n = this.slideSteps.length;
+    const u = this.headSlideT() * n;
+    while (this.slideApplied < n && u >= this.slideApplied + SLIDE_STEP_APPLY) {
+      this.applyStepResult(this.slideSteps[this.slideApplied]!);
+      this.slideApplied++;
+      this.prevPath = this.path(this.s);
+    }
+    this.logSlideTrace(u);
+  }
+
+  /** Set localStorage snackySlideDebug=1 to log during swipes. */
+  private logSlideTrace(u: number) {
+    if (typeof localStorage === "undefined" || localStorage.getItem("snackySlideDebug") !== "1") return;
+    const n = this.slideSteps.length;
+    const seg = Math.min(Math.floor(u), Math.max(0, n - 1));
+    const lt = u - seg;
+    const eaten = this.slideSteps
+      .slice(0, this.slideApplied)
+      .filter((s) => s.ate >= 0)
+      .map((s) => s.ate);
+    const tail = this.s.cars.length ? this.s.cars[this.s.cars.length - 1] : "—";
+    const msg = `u=${u.toFixed(3)} seg=${seg} t=${lt.toFixed(3)} head=${this.s.head} applied=${this.slideApplied}/${n} eaten=[${eaten}] carsLen=${this.s.cars.length} headCar=${this.s.cars[0] ?? "—"} tailCar=${tail} cars=[${this.s.cars.join(",")}]`;
+    if (msg !== this.slideDebugLast) {
+      this.slideDebugLast = msg;
+      console.log("[snacky slide]", msg);
+    }
+  }
+
+  /** Set localStorage snackyRenderDebug=1 — one line per frame while sliding (over pass). */
+  private logRenderDebug(
+    slide: ReturnType<typeof this.slideTrainDraw>,
+    parts: number,
+    visLen: number,
+    linkCount: number,
+    under: boolean[],
+  ) {
+    if (typeof localStorage === "undefined" || localStorage.getItem("snackyRenderDebug") !== "1") return;
+    let lagGap = 0;
+    if (slide && slide.path.length > 1) {
+      for (let i = 0; i < slide.path.length - 1; i++) {
+        if (this.cellStepDir(slide.path[i]!, slide.path[i + 1]!) === null) lagGap++;
       }
-      this.dir = d;
-      this.sliding = true;
-      this.stopping = false;
-      this.moveDur = this.interval();
-      this.moveEase = false;
-      this.acc = this.moveDur; // move on the next frame
-    } else {
-      this.queued = d;
+    }
+    const msg = `slide=${slide ? "yes" : "no"} parts=${parts} vis=${visLen} links=${linkCount} lagPathGaps=${lagGap} under=${under.filter(Boolean).length}/${under.length} cars=${this.s.cars.length}`;
+    if (msg !== this.renderDebugLast) {
+      this.renderDebugLast = msg;
+      console.log("[snacky render]", msg);
     }
   }
 
@@ -311,6 +456,7 @@ export class SnackyEngine {
     this.queued = -1;
     this.acc = 0;
     this.stopping = false;
+    this.clearSlideTrace();
     this.stuck = false;
     this.crateShake.clear();
     this.moveEase = false;
@@ -477,9 +623,316 @@ export class SnackyEngine {
   }
 
   private headSlideT() {
-    if (!this.sliding) return 1;
+    if (!this.sliding) {
+      if (this.settleT > 0) return clamp(1 - this.settleT / SETTLE_DURATION, 0, 1);
+      return 1;
+    }
     const f = clamp(this.acc / this.moveDur, 0, 1);
     return this.moveEase ? this.easeOut(f) : this.easeInOut(f);
+  }
+
+  /**
+   * Each train part advances through the pre-traced slide with its own lag (same as resting animation),
+   * so the body follows the head's path history around corners without cutting across grass.
+   */
+  /** Gameplay state to read topology cells from while animating part lag. */
+  private slideSnapState(partU: number): State {
+    const n = this.slideSteps.length;
+    const final = this.slideSteps[n - 1]!.state;
+    if (!this.slideStart) return this.s;
+    if (partU <= 0) return this.slideStart;
+    if (partU >= n) return final;
+    const seg = Math.floor(partU);
+    const lt = partU - seg;
+    if (lt < SLIDE_STEP_APPLY) return seg === 0 ? this.slideStart : this.slideSteps[seg - 1]!.state;
+    return this.slideSteps[seg]!.state;
+  }
+
+  /**
+   * Fruit color for body segment i (vis index; head is 0).
+   * cars[bi] rides on body[bi-1], head-to-tail: cars[0] behind head, tail at cars[length-1].
+   * Uses frozen step snapshots — not slideSnapState's before-half topology, which can hide
+   * a new tail segment that is already drawn from a later step during the same slide.
+   */
+  /** Fruit on segment i matches the same lag snapshot as that part's position (no future-step peeking). */
+  /** Road cells for link i..i-1 from a snapshot where both parts exist (lag path cells may be non-adjacent). */
+  private slideLinkCells(i: number, partUs: number[], path: number[]): [number, number] {
+    const tryU = [partUs[i - 1], partUs[i], Math.max(partUs[i - 1]!, partUs[i]!)] as const;
+    for (const pu of tryU) {
+      const st =
+        pu <= 0 && this.slideStart
+          ? this.slideStart
+          : pu >= this.slideSteps.length
+            ? this.slideSteps[this.slideSteps.length - 1]!.state
+            : this.slideSnapState(pu);
+      const a = this.trainCell(st, i - 1);
+      const b = this.trainCell(st, i);
+      if (a >= 0 && b >= 0 && this.cellStepDir(a, b) !== null) return [a, b];
+    }
+    const a = path[i - 1]!;
+    const b = path[i]!;
+    if (this.cellStepDir(a, b) !== null) return [a, b];
+    return [a, b];
+  }
+
+  private slideHasPart(st: State, i: number): boolean {
+    return this.trainCell(st, i) >= 0;
+  }
+
+  /** Gameplay snapshot that still owns body segment i at this part's lag time (eat / delivery / growth). */
+  private slidePartSnapshot(i: number, partU: number): State | null {
+    if (!this.slideStart) return this.s;
+    const n = this.slideSteps.length;
+    const pick = (st: State) => (this.slideHasPart(st, i) ? st : null);
+    if (i === 0) {
+      if (partU <= 0) return this.slideStart;
+      if (partU >= n) return this.slideSteps[n - 1]!.state;
+      return this.slideSnapState(partU);
+    }
+    if (partU <= 0) return pick(this.slideStart);
+    if (partU >= n) return pick(this.slideSteps[n - 1]!.state);
+
+    const partSt = this.slideSnapState(partU);
+    let hit = pick(partSt);
+    if (hit) return hit;
+
+    const seg = Math.min(Math.floor(partU), n - 1);
+    const before = seg === 0 ? this.slideStart : this.slideSteps[seg - 1]!.state;
+    hit = pick(before);
+    if (hit) return hit;
+
+    const step = this.slideSteps[seg]!;
+    const after = step.state;
+    if (step.ate >= 0) {
+      hit = pick(after);
+      if (hit) return hit;
+    }
+    if (step.delivered > 0) {
+      hit = pick(before);
+      if (hit) return hit;
+    }
+    hit = pick(after);
+    if (hit) return hit;
+
+    for (let s = seg - 1; s >= 0; s--) {
+      hit = pick(this.slideSteps[s]!.state);
+      if (hit) return hit;
+    }
+    return pick(this.slideStart);
+  }
+
+  private trainRoadForPart(i: number, partU: number): number {
+    const st = this.slidePartSnapshot(i, partU);
+    if (!st) return -1;
+    return this.trainCell(st, i);
+  }
+
+  /** Lag snapshot first; slide-start / final pose when short swipes can’t resolve long trains. */
+  private resolvedTrainRoad(i: number, partU: number, slideU: number): number {
+    const tryAt = (pu: number) => {
+      const r = this.trainRoadForPart(i, pu);
+      return r >= 0 ? r : -1;
+    };
+    let r = tryAt(partU);
+    if (r >= 0) return r;
+    if (partU > 0) {
+      r = tryAt(0);
+      if (r >= 0) return r;
+    }
+    const n = this.slideSteps.length;
+    if (n && slideU >= n - 1e-3) {
+      r = this.trainCell(this.slideSteps[n - 1]!.state, i);
+      if (r >= 0) return r;
+    }
+    if (this.slideStart) {
+      r = this.trainCell(this.slideStart, i);
+      if (r >= 0) return r;
+    }
+    return -1;
+  }
+
+  private carForSegment(i: number, partU: number): number {
+    if (i === 0) return -1;
+    const bi = i - 1;
+    const st = this.slidePartSnapshot(i, partU);
+    if (!st || this.trainCell(st, i) < 0) return -1;
+    return bi < st.cars.length ? st.cars[bi]! : -1;
+  }
+
+  /** Longest contiguous train drawable at u (each part uses its own lag time; no gameplay-only tail inflation). */
+  private slideTrainPartCount(u: number): number {
+    if (!this.slideStart) return this.path(this.s).length;
+    const live = this.path(this.s);
+    const n = this.slideSteps.length;
+    let cap = this.path(this.slideStart).length;
+    for (const step of this.slideSteps) cap = Math.max(cap, this.path(step.state).length);
+    cap = Math.max(cap, live.length);
+    let len = 0;
+    for (let i = 0; i < cap; i++) {
+      const partU = u - i * SEG_LAG;
+      const queryU = partU <= 0 ? 0 : partU;
+      let road = this.resolvedTrainRoad(i, queryU, u);
+      if (road < 0) {
+        if (i < live.length) road = live[i]!;
+        else if (this.slideStart && i < this.path(this.slideStart).length) road = this.path(this.slideStart)[i]!;
+      }
+      if (road < 0) break;
+      len = i + 1;
+    }
+    if (live.length && len < live.length) return live.length;
+    return len;
+  }
+
+  private slideTrainVis(): {
+    vis: { x: number; y: number }[];
+    /** Road tile each part occupies (from gameplay state, not animation endpoints). */
+    path: number[];
+    te: number[];
+    linkA: number[];
+    linkB: number[];
+    /** Fruit color per vis index (index 0 unused); from the snapshot that matches that segment's lag. */
+    carByPart: number[];
+    dir: number;
+  } | null {
+    if (!this.sliding || !this.slideStart || !this.slideSteps.length) return null;
+    this.syncSlideToAnimation();
+    const f = this.headSlideT();
+    const n = this.slideSteps.length;
+    const u = Math.min(f * n, Math.max(0, n - 1e-9));
+
+    const headSeg = Math.min(Math.floor(u), n - 1);
+    const dir = this.slideDirs[headSeg] ?? this.dir;
+    const len = this.slideTrainPartCount(u);
+    if (len < 1) return null;
+
+    const vis: { x: number; y: number }[] = [];
+    const path: number[] = [];
+    const te: number[] = [];
+    const linkA: number[] = [];
+    const linkB: number[] = [];
+    const carByPart: number[] = [];
+    const partLo: number[] = [];
+    const partHi: number[] = [];
+
+    const partUs: number[] = [];
+    for (let i = 0; i < len; i++) {
+      const partU = u - i * SEG_LAG;
+      partUs.push(partU);
+      const queryU = partU <= 0 ? 0 : partU;
+      let road = this.resolvedTrainRoad(i, queryU, u);
+      if (road < 0) {
+        const live = this.path(this.s);
+        if (i < live.length) road = live[i]!;
+        else if (this.slideStart && i < this.path(this.slideStart).length) road = this.path(this.slideStart)[i]!;
+      }
+      if (road < 0) break;
+      path[i] = road;
+      carByPart[i] = this.carForSegment(i, queryU);
+
+      if (i === 0) {
+        const seg = Math.min(Math.floor(u), n - 1);
+        const lt = u - seg;
+        const t = this.easeInOut(lt);
+        const cellA = this.slideCells[seg]!;
+        const cellB = this.slideCells[seg + 1] ?? cellA;
+        vis.push(this.lerpTrack(cellA, cellB, t));
+        te.push(t);
+        partLo[i] = cellA;
+        partHi[i] = cellB;
+        continue;
+      }
+
+      const lagRoad =
+        partU <= 0 ? this.trainRoadForPart(i, 0) : this.trainRoadForPart(i, partU);
+      if (partU <= 0 || lagRoad < 0) {
+        vis.push(this.center(road));
+        te.push(partU <= 0 ? 0 : 1);
+        partLo[i] = road;
+        partHi[i] = road;
+        continue;
+      }
+      if (partU >= n) {
+        vis.push(this.center(road));
+        te.push(1);
+        partLo[i] = road;
+        partHi[i] = road;
+        continue;
+      }
+
+      const seg = Math.min(Math.floor(partU), n - 1);
+      const lt = partU - seg;
+      const t = this.easeInOut(lt);
+      const before = seg === 0 ? this.slideStart! : this.slideSteps[seg - 1]!.state;
+      const after = this.slideSteps[seg]!.state;
+      const cb = this.trainCell(before, i);
+      const ca = this.trainCell(after, i);
+
+      if (cb >= 0 && ca >= 0 && this.cellStepDir(cb, ca) !== null) {
+        vis.push(this.lerpTrack(cb, ca, t));
+        te.push(t);
+        partLo[i] = cb;
+        partHi[i] = ca;
+      } else if (cb >= 0 && ca < 0) {
+        vis.push(this.lerpTrack(cb, cb, t));
+        te.push(t);
+        partLo[i] = cb;
+        partHi[i] = cb;
+      } else if (cb < 0 && ca >= 0) {
+        vis.push(this.lerpTrack(ca, ca, t));
+        te.push(t);
+        partLo[i] = ca;
+        partHi[i] = ca;
+      } else {
+        vis.push(this.center(road));
+        te.push(1);
+        partLo[i] = road;
+        partHi[i] = road;
+      }
+    }
+
+    for (let i = 1; i < path.length; i++) {
+      const [a, b] = this.slideLinkCells(i, partUs, path);
+      linkA[i] = a;
+      linkB[i] = b;
+      if (this.cellStepDir(a, b) === null) {
+        const pairs: [number, number][] = [
+          [path[i - 1]!, path[i]!],
+          [partHi[i - 1]!, partLo[i]!],
+          [partLo[i - 1]!, partLo[i]!],
+          [partHi[i - 1]!, partHi[i]!],
+        ];
+        for (const pair of pairs) {
+          if (this.cellStepDir(pair[0], pair[1]) !== null) {
+            linkA[i] = pair[0];
+            linkB[i] = pair[1];
+            break;
+          }
+        }
+      }
+    }
+
+    return { vis, path, te, linkA, linkB, carByPart, dir };
+  }
+
+  private slideHeadOnlyFallback(): ReturnType<typeof this.slideTrainVis> {
+    const n = this.slideSteps.length;
+    const f = this.headSlideT();
+    const u = Math.min(f * n, Math.max(0, n - 1e-9));
+    const seg = Math.min(Math.floor(u), n - 1);
+    const lt = u - seg;
+    const t = this.easeInOut(lt);
+    const cellA = this.slideCells[seg] ?? this.s.head;
+    const cellB = this.slideCells[seg + 1] ?? cellA;
+    const head = this.s.head;
+    return {
+      vis: [this.lerpTrack(cellA, cellB, t)],
+      path: [head],
+      te: [t],
+      linkA: [],
+      linkB: [],
+      carByPart: [-1],
+      dir: this.slideDirs[seg] ?? this.dir,
+    };
   }
 
   private segmentSlideT(i: number, headT: number) {
@@ -499,6 +952,215 @@ export class SnackyEngine {
 
   private path(s: State) {
     return [s.head, ...s.body];
+  }
+
+  /** Slide visual for draw when topology + vis lengths are consistent (avoids blank train frames). */
+  private slideTrainDraw(): ReturnType<typeof this.slideTrainVis> {
+    if (!this.sliding) {
+      this.slideDrawCache = undefined;
+      this.slideDrawCacheKey = "";
+      return null;
+    }
+    const key = `${this.slideSeq}:${this.acc.toFixed(4)}`;
+    if (this.slideDrawCacheKey === key && this.slideDrawCache !== undefined) {
+      const c = this.slideDrawCache;
+      if (c && c.path.length >= 1 && c.vis.length >= 1) return c;
+    }
+    let slide = this.slideTrainVis();
+    if (!slide && this.slideStart && this.slideSteps.length) {
+      slide = this.slideHeadOnlyFallback();
+    }
+    this.slideDrawCacheKey = key;
+    if (!slide || slide.path.length < 1 || slide.vis.length < 1) {
+      this.slideDrawCache = slide;
+      return slide;
+    }
+    this.slideDrawCache = slide;
+    return slide;
+  }
+
+  private idleTrainVis(cur: number[], headT: number, pass: "under" | "over", noInterp: boolean) {
+    const vis: { x: number; y: number }[] = [];
+    for (let i = 0; i < cur.length; i++) {
+      const fi = noInterp ? 1 : i === 0 ? headT : this.segmentSlideT(i, headT);
+      const oldCell = this.prevPath[Math.min(i, this.prevPath.length - 1)]!;
+      const p = noInterp ? this.center(cur[i]!) : this.lerpTrack(oldCell, cur[i]!, fi);
+      const arc = pass === "over" ? this.bridgeArcDy(cur[i]!, noInterp ? 1 : fi) : 0;
+      vis.push({ x: p.x, y: p.y + arc });
+    }
+    return vis;
+  }
+
+  /**
+   * Gameplay path for dead-end clips — stable during slides (`this.s` is sync'd to animation).
+   * Lagged slide.path cells can be non-adjacent and wrongly clip the whole train.
+   */
+  private trainClipPath(): number[] {
+    return this.path(this.s);
+  }
+
+  /** Road cell for train part i (0 = head), or -1 when that part does not exist yet. */
+  private trainCell(st: State, i: number): number {
+    if (i === 0) return st.head;
+    const bi = i - 1;
+    return bi < st.body.length ? st.body[bi]! : -1;
+  }
+
+  /** Cardinal step from one road cell to an adjacent one. */
+  private cellStepDir(from: number, to: number): number | null {
+    const cols = this.L.cols;
+    const dx = (to % cols) - (from % cols);
+    const dy = Math.floor(to / cols) - Math.floor(from / cols);
+    if (dx === 1) return 1;
+    if (dx === -1) return 3;
+    if (dy === 1) return 2;
+    if (dy === -1) return 0;
+    return null;
+  }
+
+  /** Open track tile one step from `cell` (hedge and boards count as closed). */
+  private hasFloorNeighbor(cell: number, dir: number): boolean {
+    const { cols, rows, wall, board } = this.L;
+    const x = (cell % cols) + DX[dir];
+    const y = Math.floor(cell / cols) + DY[dir];
+    if (x < 0 || y < 0 || x >= cols || y >= rows) return false;
+    const n = y * cols + x;
+    return !wall[n] && !board[n];
+  }
+
+  /** Pull a polyline vertex back so round caps do not paint onto grass at dead ends. */
+  private retractStrokeCap(pts: { x: number; y: number }[], end: number, toward: number, dist: number) {
+    const a = pts[end]!;
+    const b = pts[toward]!;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 1e-6) return;
+    const step = Math.min(dist, len * 0.45);
+    pts[end] = { x: a.x + (dx / len) * step, y: a.y + (dy / len) * step };
+  }
+
+  /**
+   * Move between two adjacent road cells along the lane centerline (one axis moves, one is fixed).
+   */
+  private lerpTrack(cellA: number, cellB: number, t: number): { x: number; y: number } {
+    const a = this.center(cellA);
+    const b = this.center(cellB);
+    const cols = this.L.cols;
+    const dx = (cellB % cols) - (cellA % cols);
+    const dy = Math.floor(cellB / cols) - Math.floor(cellA / cols);
+    if (dx !== 0 && dy === 0) return { x: a.x + (b.x - a.x) * t, y: a.y };
+    if (dy !== 0 && dx === 0) return { x: a.x, y: a.y + (b.y - a.y) * t };
+    return t < 0.5 ? a : b;
+  }
+
+  /**
+   * Body link endpoints locked to track centerlines; L-shaped through the corner tile when legs differ.
+   */
+  private trackLinkEndpoints(
+    pA: { x: number; y: number },
+    pB: { x: number; y: number },
+    cellA: number,
+    cellB: number,
+  ): { x: number; y: number }[] {
+    const cols = this.L.cols;
+    const ca = cellA % cols;
+    const cb = cellB % cols;
+    const ra = Math.floor(cellA / cols);
+    const rb = Math.floor(cellB / cols);
+    if (ra === rb) {
+      const y = this.center(cellA).y;
+      return [
+        { x: pA.x, y },
+        { x: pB.x, y },
+      ];
+    }
+    if (ca === cb) {
+      const x = this.center(cellA).x;
+      return [
+        { x, y: pA.y },
+        { x, y: pB.y },
+      ];
+    }
+    const cornerCell = roadCornerBetween(this.L, cellA, cellB);
+    if (cornerCell === null) return [pA, pB];
+    const corner = this.center(cornerCell);
+    if (Math.floor(cellA / cols) === Math.floor(cornerCell / cols)) {
+      return [
+        { x: pA.x, y: this.center(cellA).y },
+        corner,
+        { x: this.center(cellB).x, y: corner.y },
+      ];
+    }
+    return [
+      { x: this.center(cellA).x, y: pA.y },
+      corner,
+      { x: corner.x, y: this.center(cellB).y },
+    ];
+  }
+
+  private strokeTrackSegment(
+    ctx: CanvasRenderingContext2D,
+    vis: { x: number; y: number }[],
+    cellA: number,
+    cellB: number,
+    i: number,
+    lineWidth: number,
+    offsetY = 0,
+  ) {
+    const pA = vis[i - 1]!;
+    const pB = vis[i]!;
+    const onRoad = this.cellStepDir(cellA, cellB) !== null;
+    const pts = onRoad
+      ? this.trackLinkEndpoints(pA, pB, cellA, cellB).map((p) => ({ ...p }))
+      : [pA, pB];
+    if (onRoad) {
+      const cap = lineWidth * 0.5;
+      const intoA = this.cellStepDir(cellB, cellA);
+      if (intoA !== null && !this.hasFloorNeighbor(cellA, intoA)) this.retractStrokeCap(pts, 0, 1, cap);
+      const intoB = this.cellStepDir(cellA, cellB);
+      if (intoB !== null && !this.hasFloorNeighbor(cellB, intoB)) this.retractStrokeCap(pts, pts.length - 1, pts.length - 2, cap);
+    }
+    ctx.beginPath();
+    ctx.moveTo(pts[0]!.x, pts[0]!.y + offsetY);
+    for (let k = 1; k < pts.length; k++) ctx.lineTo(pts[k]!.x, pts[k]!.y + offsetY);
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+
+  private linkMidpoint(vis: { x: number; y: number }[], cellA: number, cellB: number, i: number) {
+    const pA = vis[i - 1]!;
+    const pB = vis[i]!;
+    const pts =
+      this.cellStepDir(cellA, cellB) !== null
+        ? this.trackLinkEndpoints(pA, pB, cellA, cellB)
+        : [pA, pB];
+    if (pts.length === 2) {
+      return { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
+    }
+    return pts[1]!;
+  }
+
+  /** Head faces the road axis it is traveling on — not a diagonal to the lagging neck. */
+  private headDrawDir(cur: number[], drawDir: number): number {
+    if (this.sliding && this.slideDirs.length && this.slideSteps.length) {
+      const u = this.headSlideT() * this.slideSteps.length;
+      const seg = Math.min(Math.floor(u), this.slideDirs.length - 1);
+      const lt = u - seg;
+      if (lt >= 0.42 && seg + 1 < this.slideDirs.length && this.slideDirs[seg] !== this.slideDirs[seg + 1]) {
+        return this.slideDirs[seg + 1]!;
+      }
+      return this.slideDirs[seg]!;
+    }
+    if (cur.length >= 2) {
+      const d = this.cellStepDir(cur[1]!, cur[0]!);
+      if (d !== null) return d;
+    }
+    if (this.prevPath.length >= 1 && cur.length >= 1) {
+      const d = this.cellStepDir(this.prevPath[0]!, cur[0]!);
+      if (d !== null) return d;
+    }
+    return drawDir;
   }
 
   private remaining() {
@@ -525,56 +1187,32 @@ export class SnackyEngine {
   }
 
   private interval() {
-    // Speeds up gently with the level, from 15 to 22 cells per second.
-    return 1 / Math.min(22, 15 + (this.n - 1) * 0.06);
+    // Speeds up gently with the level (~12–17 cells/s; a touch slower than before).
+    return 1.2 / Math.min(18, 12 + (this.n - 1) * 0.05);
   }
 
   /** Called after the train stops. A queued swipe starts the next slide right away. */
   private afterStop() {
     if (this.queued >= 0) {
-      if (stepOnce(this.L, this.s, this.queued) !== "wall") this.pushUndo();
-      this.dir = this.queued;
+      const d = this.queued;
       this.queued = -1;
-      this.sliding = true;
-      this.stopping = false;
-      this.moveDur = this.interval();
-      this.moveEase = false;
-      this.acc = this.moveDur; // the next slide starts right away
+      this.beginSlide(d);
     } else {
       this.sliding = false;
       this.checkStuck();
     }
   }
 
-  private step() {
-    const r = stepOnce(this.L, this.s, this.dir);
-    if (r === "body") {
-      this.crash();
-      return;
-    }
-    if (r === "wall") {
-      this.prevPath = this.path(this.s);
-      this.sliding = false;
-      this.impactSquash = IMPACT_SQUASH * 0.85;
-      this.afterStop();
-      return;
-    }
-
-    if (r.moved) this.prevPath = this.path(this.s);
+  private applyStepResult(r: StepResult) {
     const gotBefore = this.gotTotal();
     const gf0 = this.s.gf;
     const goldenBefore = this.s.cars.filter((c) => c === GOLDEN_FRUIT).length;
-    this.s = r.state;
+    this.s = copyState(r.state);
     if (r.moved && this.s.gf !== gf0) {
       for (let g = 0; g < 16; g++) {
         if (((gf0 ^ this.s.gf) >> g) & 1) this.gateFlip.set(g, 0.45);
       }
     }
-    if (!r.moved) this.prevPath = this.path(this.s);
-    // A move onto a stop takes longer and eases out, so the train slows down onto the dot.
-    this.moveEase = r.stop;
-    this.moveDur = this.interval() * (r.stop ? STOP_SLOW : 1);
-
     if (r.ate >= 0) {
       this.eaten++;
       const ateCol = r.ate;
@@ -593,7 +1231,6 @@ export class SnackyEngine {
       if (eatenFi >= 0) this.fruitPop.delete(eatenFi);
     }
     if (r.delivered > 0) {
-      // Only fruit that fits in the crate counts. Anything past a full crate is dropped and not counted.
       const fitted = this.gotTotal() - gotBefore;
       this.delivered += fitted;
       const goldenAfter = this.s.cars.filter((c) => c === GOLDEN_FRUIT).length;
@@ -607,20 +1244,60 @@ export class SnackyEngine {
       this.burst(r.crateCell, ["#fff", "#fff8e8", "#ffd54a", "#ff8fc2", "#9be58b"], 22, pickPraise(this.delivered));
     }
     if (r.replaced) {
-      // The crate is full: it fades away, then the station's next crate (if any) pops in.
       this.leaving.push({ cell: r.crateCell, k: r.crate, count: CRATE_CAP, t: 0 });
       this.appear[this.L.crateAt[r.crateCell]] = -0.7;
       this.burst(r.crateCell, ["#ffd54a", "#fff", PALETTE[r.crate].fill], 14);
       haptic("crate");
     }
+  }
 
+  /** Apply traced steps and end the slide animation. */
+  private finishSlide() {
+    if (!this.slideStart || !this.slideSteps.length) {
+      this.sliding = false;
+      this.clearSlideTrace();
+      return;
+    }
+    while (this.slideApplied < this.slideSteps.length) {
+      this.applyStepResult(this.slideSteps[this.slideApplied]!);
+      assertTrainOnRoad(this.L, this.s);
+      this.slideApplied++;
+      this.prevPath = this.path(this.s);
+    }
+    const last = this.slideSteps[this.slideSteps.length - 1]!;
+    const onJunctionDot = this.L.dot[this.s.head] === 1;
+    const pause = this.slideEndsStop && (onJunctionDot || last.delivered > 0);
+    const lastDir = this.slideDirs[this.slideDirs.length - 1];
+    if (lastDir !== undefined) this.dir = lastDir;
+    const settlePrev =
+      pause && this.slideCells.length >= 2
+        ? (() => {
+            const p = this.path(this.s);
+            const out = p.slice();
+            out[0] = this.slideCells[this.slideCells.length - 2] ?? p[0]!;
+            for (let i = 1; i < out.length; i++) {
+              out[i] = p[Math.min(i, p.length - 1)]!;
+            }
+            return out;
+          })()
+        : null;
+    this.clearSlideTrace();
+    this.sliding = false;
+    this.acc = 0;
+    this.prevPath = settlePrev ?? this.path(this.s);
     if (this.done()) {
       this.win();
       return;
     }
     this.refill();
-    // Keep animating until the head has actually arrived, then rest (see update).
-    if (r.stop) this.stopping = true;
+    if (pause) {
+      this.impactSquash = IMPACT_SQUASH;
+      this.settleT = SETTLE_DURATION;
+      this.afterStop();
+    } else if (this.slideEndsStop) {
+      this.impactSquash = IMPACT_SQUASH * 0.85;
+      this.afterStop();
+    } else this.afterStop();
   }
 
   /** True when every direction is blocked (wall, board, closed gate, own body, or backing up). */
@@ -648,6 +1325,7 @@ export class SnackyEngine {
     this.crashes++;
     this.shake = 0.5;
     this.sliding = false;
+    this.clearSlideTrace();
     this.tone(180, 0.35, "sawtooth", 0.09, 40);
     this.burst(this.s.head, ["#fff", "#ff5d8f", "#ffb3c6"], 16);
     haptic("crash");
@@ -812,6 +1490,7 @@ export class SnackyEngine {
     // Cancel any slide in progress and any swipe waiting behind it: the train is back at rest.
     this.sliding = false;
     this.queued = -1;
+    this.clearSlideTrace();
     this.stuck = false;
     this.stopping = false;
     this.moveEase = false;
@@ -959,23 +1638,9 @@ export class SnackyEngine {
     }
 
     if (this.phase === "playing" && this.sliding) {
+      this.syncSlideToAnimation();
       this.acc += dt;
-      let guard = 0;
-      while (this.phase === "playing" && this.sliding && guard++ < 3) {
-        if (this.acc < this.moveDur) break; // wait until the last move has finished animating
-        this.acc -= this.moveDur;
-        if (this.stopping) {
-          // The slow-down onto the stop is done, so the train is at rest now.
-          this.stopping = false;
-          this.acc = 0;
-          this.sliding = false;
-          this.impactSquash = IMPACT_SQUASH;
-          this.settleT = SETTLE_DURATION;
-          this.afterStop();
-          break;
-        }
-        this.step();
-      }
+      if (this.acc >= this.moveDur) this.finishSlide();
     } else if (this.phase === "playing") {
       this.acc = 0;
     } else if (this.phase === "crashing") {
@@ -1222,31 +1887,43 @@ export class SnackyEngine {
    * Every crossing is a stop. A marker sits in the middle of each one, and the crossing the train is
    * waiting on gets a pulsing ring, so it's clear the train is waiting for the cross.
    */
+  private drawDotMarker(p: { x: number; y: number }, cs: number, tint: { fill: string; dark: string } | null, waiting: boolean, pulse: number) {
+    const { ctx } = this;
+    if (waiting) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, cs * (0.34 + 0.06 * pulse), 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(255,213,74,${0.55 + 0.35 * pulse})`;
+      ctx.lineWidth = Math.max(3, cs * 0.07);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, cs * (waiting ? 0.2 : 0.13), 0, Math.PI * 2);
+    ctx.fillStyle = tint ? tint.fill : waiting ? "#fff3b0" : "rgba(255,255,255,0.9)";
+    ctx.fill();
+    ctx.strokeStyle = tint ? tint.dark : "#2f6b1e";
+    ctx.lineWidth = Math.max(1.5, cs * 0.03);
+    ctx.stroke();
+  }
+
   private drawDots() {
-    const { ctx, cs, L } = this;
+    const { cs, L } = this;
     const waitingAt = !this.sliding && this.phase === "playing" ? this.s.head : -1;
     const pulse = 0.5 + 0.5 * Math.sin(this.t * 5);
+    const drawn = new Set<number>();
     for (let c = 0; c < L.dot.length; c++) {
-      if (!isStop(L, this.s, c)) continue;
-      const p = this.center(c);
-      const waiting = c === waitingAt;
-      // A dot beside a crate takes that crate's color, so it's clear what the train is stopping for.
+      if (L.dot[c] !== 1) continue;
       const station = crateBeside(L, this.s, c);
+      if (station >= 0 && activeColor(L, this.s, station) < 0) continue;
+      drawn.add(c);
       const tint = station >= 0 ? PALETTE[activeColor(L, this.s, station)] : null;
-      if (waiting) {
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, cs * (0.34 + 0.06 * pulse), 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(255,213,74,${0.55 + 0.35 * pulse})`;
-        ctx.lineWidth = Math.max(3, cs * 0.07);
-        ctx.stroke();
-      }
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, cs * (waiting ? 0.2 : 0.13), 0, Math.PI * 2);
-      ctx.fillStyle = tint ? tint.fill : waiting ? "#fff3b0" : "rgba(255,255,255,0.9)";
-      ctx.fill();
-      ctx.strokeStyle = tint ? tint.dark : "#2f6b1e";
-      ctx.lineWidth = Math.max(1.5, cs * 0.03);
-      ctx.stroke();
+      this.drawDotMarker(this.center(c), cs, tint, c === waitingAt, pulse);
+    }
+    // Colored crate dock dots on road beside a crate (not junction stops on bends).
+    for (let c = 0; c < L.cols * L.rows; c++) {
+      if (drawn.has(c) || L.wall[c] || L.board[c] || L.dot[c] === 1) continue;
+      const station = crateBeside(L, this.s, c);
+      if (station < 0 || activeColor(L, this.s, station) < 0) continue;
+      this.drawDotMarker(this.center(c), cs, PALETTE[activeColor(L, this.s, station)], c === waitingAt, pulse);
     }
   }
 
@@ -1438,6 +2115,58 @@ export class SnackyEngine {
         }
       }
       ctx.restore();
+    }
+  }
+
+  /**
+   * Grass-only trim: remove a one-cell cap spill outside a dead end without infinite half-planes
+   * that could empty the clip region for the whole train (stacked with bridge clips).
+   */
+  private clipGrassOutsideDeadEnd(cell: number, intoTrackDir: number) {
+    const { ctx, cs, ox, oy, W, H } = this;
+    const cols = this.L.cols;
+    const x = cell % cols;
+    const y = Math.floor(cell / cols);
+    const x0 = ox + x * cs;
+    const y0 = oy + y * cs;
+    const spill = (intoTrackDir + 2) % 4;
+    const pad = cs * 1.05;
+    ctx.beginPath();
+    ctx.rect(0, 0, W, H);
+    if (spill === 0) ctx.rect(x0 - pad, y0 - pad, cs + 2 * pad, pad);
+    else if (spill === 2) ctx.rect(x0 - pad, y0 + cs, cs + 2 * pad, pad);
+    else if (spill === 1) ctx.rect(x0 + cs, y0 - pad, pad, cs + 2 * pad);
+    else ctx.rect(x0 - pad, y0 - pad, pad, cs + 2 * pad);
+    ctx.clip("evenodd");
+  }
+
+  private deadEndClipCount(cur: number[]) {
+    if (cur.length < 2) return 0;
+    let n = 0;
+    const tail = cur[cur.length - 1]!;
+    const prev = cur[cur.length - 2]!;
+    const tailInto = this.cellStepDir(prev, tail);
+    if (tailInto !== null && !this.hasFloorNeighbor(tail, tailInto)) n++;
+    const head = cur[0]!;
+    const neck = cur[1]!;
+    const headInto = this.cellStepDir(neck, head);
+    if (headInto !== null && !this.hasFloorNeighbor(head, headInto)) n++;
+    return n;
+  }
+
+  private clipTrainAtDeadEnds(cur: number[]) {
+    if (cur.length < 2) return;
+    const tail = cur[cur.length - 1]!;
+    const prev = cur[cur.length - 2]!;
+    const tailInto = this.cellStepDir(prev, tail);
+    if (tailInto !== null && !this.hasFloorNeighbor(tail, tailInto)) {
+      this.clipGrassOutsideDeadEnd(tail, tailInto);
+    }
+    const head = cur[0]!;
+    const neck = cur[1]!;
+    const headInto = this.cellStepDir(neck, head);
+    if (headInto !== null && !this.hasFloorNeighbor(head, headInto)) {
+      this.clipGrassOutsideDeadEnd(head, headInto);
     }
   }
 
@@ -1824,13 +2553,29 @@ export class SnackyEngine {
     return true;
   }
 
-  /** Every color any station queue will ever show (field fruit must be one of these). */
-  private levelCrateColors(): number[] {
+  /** Distinct fruit colors still waiting in crate queues (current crate and any not yet reached). */
+  private remainingCrateColors(): number[] {
     const seen = new Set<number>();
-    for (const q of this.L.stationColors) {
-      for (const k of q) if (k >= 0 && k < FRUIT_COUNT) seen.add(k);
+    const L = this.L;
+    for (let station = 0; station < L.stationColors.length; station++) {
+      const idx = (this.s.sq >> (3 * station)) & 7;
+      const q = L.stationColors[station];
+      for (let j = idx; j < q.length; j++) {
+        const k = q[j];
+        if (k >= 0 && k < FRUIT_COUNT) seen.add(k);
+      }
     }
     return [...seen];
+  }
+
+  /** Fruit types currently sitting on the road (not yet eaten). */
+  private colorsOnField(): Set<number> {
+    const set = new Set<number>();
+    const mask = this.s.mask;
+    for (let i = 0; i < this.L.fruitColor.length; i++) {
+      if (mask & (1 << i)) set.add(this.L.fruitColor[i]);
+    }
+    return set;
   }
 
   private shuffleInPlace(arr: number[]) {
@@ -1841,8 +2586,9 @@ export class SnackyEngine {
   }
 
   /**
-   * Mix urgent crate colors with the full level palette so the field feels busy but stays fair.
-   * At least 4–5 picks are colors active crates still need; the rest are any color from crate queues.
+   * Mix urgent crate colors with colors still needed from remaining crates.
+   * Each batch includes at least one of each color still in a crate queue (not already on the field),
+   * then 4–5 urgent active-crate colors, then random picks from those remaining colors.
    */
   private buildRefillPool(batch: number): number[] {
     const L = this.L;
@@ -1859,8 +2605,14 @@ export class SnackyEngine {
     need.forEach((n, k) => {
       for (let j = 0; j < n; j++) needPool.push(k);
     });
-    const levelColors = this.levelCrateColors();
-    if (!needPool.length && !levelColors.length) return [];
+    const crateColors = this.remainingCrateColors();
+    if (!needPool.length && !crateColors.length) return [];
+
+    const pool: number[] = [];
+    const onField = this.colorsOnField();
+    const cover = crateColors.filter((k) => !onField.has(k));
+    this.shuffleInPlace(cover);
+    for (let i = 0; i < Math.min(cover.length, batch); i++) pool.push(cover[i]);
 
     this.shuffleInPlace(needPool);
     const urgentWant = needPool.length
@@ -1869,12 +2621,12 @@ export class SnackyEngine {
           MIN_URGENT_FIELD_FRUIT + Math.floor(Math.random() * (MAX_URGENT_FIELD_FRUIT - MIN_URGENT_FIELD_FRUIT + 1)),
         )
       : 0;
-    const urgent = Math.min(batch, urgentWant);
-    const pool = needPool.slice(0, urgent);
+    const urgent = Math.min(batch - pool.length, urgentWant);
+    pool.push(...needPool.slice(0, urgent));
 
     while (pool.length < batch) {
-      if (levelColors.length) {
-        pool.push(levelColors[Math.floor(Math.random() * levelColors.length)]);
+      if (crateColors.length) {
+        pool.push(crateColors[Math.floor(Math.random() * crateColors.length)]);
       } else if (needPool.length) {
         pool.push(needPool[pool.length % needPool.length]);
       } else break;
@@ -1916,7 +2668,7 @@ export class SnackyEngine {
     const free: number[] = [];
     for (let c = 0; c < L.cols * L.rows; c++) {
       if (!reach[c] || L.wall[c] || L.board[c] || L.gateAt[c] >= 0 || L.bridge[c] >= 0 || occupied.has(c)) continue;
-      if (isStop(L, this.s, c)) continue; // keep the dots clear
+      if (L.dot[c] === 1) continue; // keep junction dots clear for stops
       if (L.fruitIdx[c] >= 0 && (mask & (1 << L.fruitIdx[c]))) continue;
       free.push(c);
     }
@@ -1925,7 +2677,11 @@ export class SnackyEngine {
       [free[i], free[j]] = [free[j], free[i]];
     }
 
-    const batchTarget = Math.max(MIN_FIELD_FRUIT - on, MIN_FIELD_FRUIT + Math.floor(Math.random() * 5));
+    const palette = this.remainingCrateColors().length;
+    const batchTarget = Math.max(
+      Math.max(MIN_FIELD_FRUIT - on, MIN_FIELD_FRUIT + Math.floor(Math.random() * 5)),
+      palette,
+    );
     const pool = this.buildRefillPool(Math.min(batchTarget, free.length));
     if (!pool.length) return;
     const batch = Math.min(pool.length, free.length, batchTarget);
@@ -2077,87 +2833,289 @@ export class SnackyEngine {
     ctx.restore();
   }
 
-  /** Is part i of the train passing UNDER a bridge deck right now? */
-  private isUnder(cur: number[], i: number): boolean {
-    const cell = cur[i];
+  /** 0 = moving horizontally, 1 = vertically (matches bridge deck axis). */
+  private travelAxisAt(
+    i: number,
+    cur: number[],
+    slide: ReturnType<typeof this.slideTrainDraw>,
+  ): number {
+    const axisFromStep = (a: number, b: number): number | null => {
+      const d = this.cellStepDir(a, b);
+      if (d === null) return null;
+      return d === 1 || d === 3 ? 0 : 1;
+    };
+    if (slide) {
+      if (i >= 1 && slide.linkA[i] !== undefined && slide.linkB[i] !== undefined) {
+        const ax = axisFromStep(slide.linkA[i]!, slide.linkB[i]!);
+        if (ax !== null) return ax;
+      }
+      if (i === 0 && slide.linkA[1] !== undefined && slide.linkB[1] !== undefined) {
+        const ax = axisFromStep(slide.linkB[1]!, slide.linkA[1]!);
+        if (ax !== null) return ax;
+      }
+      const d = slide.dir;
+      return d % 2 === 1 ? 0 : 1;
+    }
+    const cols = this.L.cols;
+    const sameRow = (a: number, b: number) => Math.floor(a / cols) === Math.floor(b / cols);
+    const cell = cur[i]!;
+    let prev: number;
+    if (i > 0 && this.cellStepDir(cur[i - 1]!, cell) !== null) prev = cur[i - 1]!;
+    else if (i > 0) {
+      const gp = this.path(this.s);
+      prev = gp[Math.min(i, gp.length - 1)] ?? cell;
+    } else if (cur.length > 1 && this.cellStepDir(cur[1]!, cell) !== null) prev = cur[1]!;
+    else prev = this.prevPath[0] ?? cell;
+    if (prev !== cell) return sameRow(prev, cell) ? 0 : 1;
+    return this.dir % 2 === 1 ? 0 : 1;
+  }
+
+  /** Is part i passing UNDER a bridge deck at its drawn position / motion? */
+  private isUnder(
+    cur: number[],
+    i: number,
+    slide: ReturnType<typeof this.slideTrainDraw>,
+    vis?: { x: number; y: number }[],
+  ): boolean {
+    let cell = cur[i]!;
+    if (vis?.[i]) {
+      const at = this.cellAt(vis[i]!.x, vis[i]!.y);
+      if (at >= 0) cell = at;
+    }
     const over = this.L.bridge[cell];
     if (over < 0) return false;
-    const cols = this.L.cols;
-    const prev = this.prevPath[Math.min(i, this.prevPath.length - 1)];
-    const sameRow = (a: number, b: number) => Math.floor(a / cols) === Math.floor(b / cols);
-    let axis: number;
-    if (prev !== cell) axis = sameRow(prev, cell) ? 0 : 1;
-    else if (i > 0) axis = sameRow(cur[i - 1], cell) ? 0 : 1;
-    else axis = this.dir % 2 === 1 ? 0 : 1;
+    return this.travelAxisAt(i, cur, slide) !== over;
+  }
+
+  /** Whether body link i travels under a bridge (motion + visible midpoint), not lag tile alone. */
+  private linkPassesUnder(
+    i: number,
+    cur: number[],
+    slide: ReturnType<typeof this.slideTrainDraw> | null,
+    vis: { x: number; y: number }[],
+  ): boolean {
+    const pair = this.resolveLinkCells(i, cur, cur, slide);
+    if (!pair) return false;
+    const [a, b] = pair;
+    const step = this.cellStepDir(a, b);
+    if (step === null) return false;
+    const axis = step === 1 || step === 3 ? 0 : 1;
+    for (const cell of [a, b]) {
+      const over = this.L.bridge[cell];
+      if (over >= 0 && axis !== over) return true;
+    }
+    const mx = (vis[i - 1]!.x + vis[i]!.x) / 2;
+    const my = (vis[i - 1]!.y + vis[i]!.y) / 2;
+    const mid = this.cellAt(mx, my);
+    if (mid < 0) return false;
+    const over = this.L.bridge[mid];
+    if (over < 0) return false;
     return axis !== over;
+  }
+
+  /** Per-index road cells aligned with vis[] (same length as draw plan). */
+  private trainTopoPath(slide: ReturnType<typeof this.slideTrainDraw>, cur: number[]) {
+    return cur;
+  }
+
+  /** Resolve link endpoints: prefer slide motion pair, then adjacent cur, then synced gameplay. */
+  private resolveLinkCells(
+    i: number,
+    cur: number[],
+    topo: number[],
+    slide: ReturnType<typeof this.slideTrainDraw> | null,
+  ): [number, number] | null {
+    if (slide) {
+      const a = slide.linkA[i];
+      const b = slide.linkB[i];
+      if (a !== undefined && b !== undefined && this.cellStepDir(a, b) !== null) return [a, b];
+    }
+    if (i > 0 && i < cur.length) {
+      const a = cur[i - 1]!;
+      const b = cur[i]!;
+      if (this.cellStepDir(a, b) !== null) return [a, b];
+    }
+    const gp = this.path(this.s);
+    if (i < gp.length && i - 1 >= 0) {
+      const a = gp[i - 1]!;
+      const b = gp[i]!;
+      if (this.cellStepDir(a, b) !== null && gp.length === cur.length) return [a, b];
+    }
+    return null;
+  }
+
+  private planTrainDraw(pass: "under" | "over", flags: RenderDebugFlags) {
+    const logicalPath = this.path(this.s);
+    const headT = this.headSlideT();
+    let slide = this.sliding ? this.slideTrainDraw() : null;
+  let visMode: TrainDrawPlanSnapshot["slidingVisMode"] = "idle";
+    let cur = logicalPath;
+    let vis: { x: number; y: number }[];
+    let drawDir = this.dir;
+    if (flags.rawGeometry) slide = null;
+    if (!slide && this.sliding && this.slideStart && this.slideSteps.length) {
+      slide = this.slideTrainVis() ?? this.slideHeadOnlyFallback();
+      visMode = slide ? "slide" : "fallback";
+    }
+    if (slide) {
+      visMode = "slide";
+      const parts = Math.min(slide.path.length, slide.vis.length);
+      cur = slide.path.slice(0, parts);
+      vis = slide.vis.slice(0, parts).map((v, i) => ({
+        x: v.x,
+        y: v.y + (pass === "over" ? this.bridgeArcDy(slide.path[i]!, slide.te[i]!) : 0),
+      }));
+      drawDir = slide.dir;
+    } else {
+      cur = logicalPath;
+      vis = this.idleTrainVis(cur, headT, pass, flags.noInterp);
+    }
+    let L = cur.length;
+    if (L < 1 && logicalPath.length >= 1) {
+      visMode = "fallback";
+      cur = logicalPath;
+      L = cur.length;
+      vis = cur.map((c) => this.center(c));
+    }
+    const topo = this.trainTopoPath(slide, cur).slice(0, L);
+    const under = cur.map((_, i) => this.isUnder(cur, i, slide, vis));
+    const drawing = pass === "under";
+    const linkCell = (i: number): [number, number] => {
+      const resolved = this.resolveLinkCells(i, cur, topo, slide);
+      if (resolved) return resolved;
+      return [cur[i - 1]!, cur[i]!];
+    };
+    const links: number[] = [];
+    const missedLinks: number[] = [];
+    for (let i = 1; i < L; i++) {
+      const pair = this.resolveLinkCells(i, cur, topo, slide);
+      if (!pair) {
+        missedLinks.push(i);
+        continue;
+      }
+      const linkUnder = this.linkPassesUnder(i, cur, slide, vis);
+      if (linkUnder !== drawing) continue;
+      links.push(i);
+    }
+    const headOnPass = L >= 1 && under[0] === drawing;
+    const bridges: number[] = [];
+    for (let c = 0; c < this.L.bridge.length; c++) {
+      if (this.L.bridge[c] >= 0) bridges.push(c);
+    }
+    const drawable = links.length + (headOnPass ? 1 : 0);
+    const expectedLinks = Math.max(0, L - 1);
+    let linkAccounting = {
+      expectedLinks,
+      missedLinks,
+      headBodyGap: false,
+      orphanUnderParts: 0,
+      topoVisMismatch: 0,
+    };
+    if (expectedLinks > 0) {
+      linkAccounting.orphanUnderParts = under.filter(Boolean).length;
+    }
+    return {
+      logicalPath,
+      cur,
+      topo,
+      vis,
+      under,
+      links,
+      L,
+      drawDir,
+      headOnPass,
+      drawable,
+      visMode,
+      bridges,
+      headT,
+      missedLinks,
+      linkAccounting,
+    };
+  }
+
+  private drawTrainFallbackLogical(pass: "under" | "over") {
+    const { ctx, cs } = this;
+    const cur = this.path(this.s);
+    const vis = cur.map((c) => this.center(c));
+    if (!vis.length) return;
+    this.headPos = vis[0]!;
+    const under = cur.map((_, i) => this.isUnder(cur, i, null, vis));
+    const drawing = pass === "under";
+    const width = cs * FRUIT_RADIUS * 2;
+    for (let i = 1; i < cur.length; i++) {
+      if ((under[i - 1] || under[i]) !== drawing) continue;
+      const a = cur[i - 1]!;
+      const b = cur[i]!;
+      if (this.cellStepDir(a, b) === null) continue;
+      ctx.strokeStyle = "#6a3ac0";
+      ctx.lineWidth = width;
+      this.strokeTrackSegment(ctx, vis, a, b, i, width);
+    }
+    if (under[0] === drawing) {
+      ctx.fillStyle = "#9b5cf5";
+      ctx.beginPath();
+      ctx.arc(vis[0]!.x, vis[0]!.y, cs * FRUIT_RADIUS, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 
   /** Draws the parts of the train that are under a bridge (pass "under") or everything else (pass "over"). */
   private drawTrain(pass: "under" | "over") {
     const { ctx, cs } = this;
-    const cur = this.path(this.s);
-    const L = cur.length;
-    const headT = this.headSlideT();
-    const vis: { x: number; y: number }[] = [];
-    for (let i = 0; i < L; i++) {
-      const fi = i === 0 ? headT : this.segmentSlideT(i, headT);
-      const to = this.center(cur[i]);
-      const oldCell = this.prevPath[Math.min(i, this.prevPath.length - 1)];
-      const from = this.center(oldCell);
-      const arc = pass === "over" ? this.bridgeArcDy(cur[i], fi) : 0;
-      vis.push({
-        x: from.x + (to.x - from.x) * fi,
-        y: from.y + (to.y - from.y) * fi + arc,
-      });
-    }
-    this.headPos = vis[0];
+    this.renderFlags = readRenderDebugFlags();
+    const plan = this.planTrainDraw(pass, this.renderFlags);
+    let { cur, vis, under, links, L, drawDir } = plan;
+    if (L < 1) return;
+    this.headPos = vis[0]!;
     const crashing = this.phase === "crashing" || this.phase === "crashed";
-    const under = cur.map((_, i) => this.isUnder(cur, i));
     const drawing = pass === "under";
+    const slide = this.sliding && !this.renderFlags.rawGeometry ? this.slideTrainDraw() : null;
 
     // The body is a ribbon that tapers from the neck to the tail. Each link is drawn on its own so the width
     // can change along the train; round caps hide the joins. A link goes under a bridge if either end does.
     const n = L - 1;
     // Constant width: the body is as wide as a fruit on the field, so the snake reads as a row of the same fruit.
     const width = (_i: number) => cs * FRUIT_RADIUS * 2;
-    const links: number[] = [];
-    for (let i = 1; i < L; i++) if ((under[i - 1] || under[i]) === drawing) links.push(i);
+    const linkCell = (i: number): [number, number] => {
+      const resolved = this.resolveLinkCells(i, cur, plan.topo, slide);
+      if (resolved) return resolved;
+      return [cur[i - 1]!, cur[i]!];
+    };
+    if (plan.drawable < 1 && this.phase === "playing" && !this.renderFlags.rawGeometry) {
+      this.drawTrainFallbackLogical(pass);
+      return;
+    }
+    if (pass === "over" && this.sliding) {
+      this.logRenderDebug(slide, L, vis.length, links.length, under);
+    }
+    this.lastDrawPlan = { pass, plan };
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
     // outline
     ctx.strokeStyle = "#2a1260";
     for (const i of links) {
-      ctx.lineWidth = width(i) + cs * 0.08;
-      ctx.beginPath();
-      ctx.moveTo(vis[i - 1].x, vis[i - 1].y);
-      ctx.lineTo(vis[i].x, vis[i].y);
-      ctx.stroke();
+      const [ca, cb] = linkCell(i);
+      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i) + cs * 0.08);
     }
     // body, a little darker toward the tail
     for (const i of links) {
       const shade = n > 1 ? (i - 1) / (n - 1) : 0;
       ctx.strokeStyle = `rgb(${Math.round(150 - 40 * shade)}, ${Math.round(88 - 30 * shade)}, ${Math.round(236 - 40 * shade)})`;
-      ctx.lineWidth = width(i);
-      ctx.beginPath();
-      ctx.moveTo(vis[i - 1].x, vis[i - 1].y);
-      ctx.lineTo(vis[i].x, vis[i].y);
-      ctx.stroke();
+      const [ca, cb] = linkCell(i);
+      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i));
     }
     // light stripe along the back, shifted up so the body looks round
     ctx.strokeStyle = "rgba(255,255,255,0.28)";
     for (const i of links) {
-      ctx.lineWidth = width(i) * 0.3;
       const o = -width(i) * 0.14;
-      ctx.beginPath();
-      ctx.moveTo(vis[i - 1].x, vis[i - 1].y + o);
-      ctx.lineTo(vis[i].x, vis[i].y + o);
-      ctx.stroke();
+      const [ca, cb] = linkCell(i);
+      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i) * 0.3, o);
     }
     // scale pattern: a diamond on the back of every link
     ctx.fillStyle = "rgba(42,18,96,0.35)";
     for (const i of links) {
-      const mx = (vis[i - 1].x + vis[i].x) / 2;
-      const my = (vis[i - 1].y + vis[i].y) / 2;
+      const [ca, cb] = linkCell(i);
+      const { x: mx, y: my } = this.linkMidpoint(vis, ca, cb, i);
       const r = width(i) * 0.26;
       ctx.beginPath();
       ctx.moveTo(mx, my - r);
@@ -2169,11 +3127,22 @@ export class SnackyEngine {
     }
     // the tail ends in a small point
     if (n >= 1 && under[L - 1] === drawing) {
-      const a = vis[L - 2 >= 0 ? L - 2 : 0];
-      const b = vis[L - 1];
+      const [ca, cb] = linkCell(L - 1);
+      const pA = vis[L - 2]!;
+      const pB = vis[L - 1]!;
+      const pts =
+        this.cellStepDir(ca, cb) !== null
+          ? this.trackLinkEndpoints(pA, pB, ca, cb)
+          : [pA, pB];
+      const b = pts[pts.length - 1]!;
+      const a = pts.length >= 2 ? pts[pts.length - 2]! : vis[L - 2]!;
       const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
-      const tx = b.x + ((b.x - a.x) / len) * cs * 0.16;
-      const ty = b.y + ((b.y - a.y) / len) * cs * 0.16;
+      const tailCell = cur[L - 1]!;
+      const away = this.cellStepDir(cur[L - 2]!, tailCell);
+      const tailSpill =
+        away !== null && !this.hasFloorNeighbor(tailCell, away) ? 0 : cs * 0.16;
+      const tx = b.x + ((b.x - a.x) / len) * tailSpill;
+      const ty = b.y + ((b.y - a.y) / len) * tailSpill;
       ctx.strokeStyle = "#2a1260";
       ctx.lineWidth = cs * 0.1;
       ctx.beginPath();
@@ -2188,19 +3157,26 @@ export class SnackyEngine {
       ctx.stroke();
     }
 
-    const cars = this.s.cars;
-    // Each car is a fruit the snake has swallowed, riding on its back. Tail first, so cars nearer the head draw on top.
+  // Each car is a fruit the snake has swallowed, riding on its back. Tail first, so cars nearer the head draw on top.
     for (let i = L - 1; i >= 1; i--) {
       if (under[i] !== drawing) continue;
+      const k = slide ? (slide.carByPart[i] ?? -1) : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1;
+      if (k < 0) continue;
       const pulse = this.carPulse[i - 1] ?? 0;
       const ps = pulse > 0 ? 1 + 0.28 * Math.sin((1 - pulse / 0.4) * Math.PI) : 1;
-      this.fruitBall(vis[i].x, vis[i].y, cs * FRUIT_RADIUS * ps, cars[i - 1], true);
+      const [fca, fcb] = linkCell(i);
+      const fp =
+        slide && this.cellStepDir(fca, fcb) !== null
+          ? this.linkMidpoint(vis, fca, fcb, i)
+          : vis[i]!;
+      this.fruitBall(fp.x, fp.y, cs * FRUIT_RADIUS * ps, k, true);
     }
 
     if (under[0] !== drawing) return;
     const hv = vis[0];
-    const fx = DX[this.dir];
-    const fy = DY[this.dir];
+    const face = this.headDrawDir(cur, drawDir);
+    const fx = DX[face];
+    const fy = DY[face];
     const px = -fy;
     const py = fx;
 
@@ -2347,8 +3323,84 @@ export class SnackyEngine {
     ctx.restore();
   }
 
+  private recordRenderDiagnostics() {
+    if (this.renderDiag.isPaused) return;
+    this.renderFlags = readRenderDebugFlags();
+    const over = this.planTrainDraw("over", this.renderFlags);
+    const under = this.planTrainDraw("under", this.renderFlags);
+    const clipPath = this.trainClipPath();
+    const accounted = new Set([...over.links, ...under.links.map((i) => i)]);
+    let unaccounted = 0;
+    for (let i = 1; i < over.L; i++) {
+      if (over.missedLinks.includes(i)) continue;
+      if (!accounted.has(i)) unaccounted++;
+    }
+    const snapshot: TrainDrawPlanSnapshot = {
+      frame: this.renderFrame,
+      level: this.n,
+      phase: this.phase,
+      sliding: this.sliding,
+      settling: this.settleT > 0,
+      headCell: this.s.head,
+      headXY: { x: this.headPos.x, y: this.headPos.y },
+      logicalPath: [...over.logicalPath],
+      prevPath: [...this.prevPath],
+      logicalLen: over.logicalPath.length,
+      visLen: over.vis.length,
+      pathForDraw: [...over.cur],
+      movementDir: this.dir,
+      headSlideT: over.headT,
+      acc: this.acc,
+      moveDur: this.moveDur,
+      segmentsBeforeClip: over.L,
+      deadEndClipEnds: this.deadEndClipCount(clipPath),
+      underCount: over.under.filter(Boolean).length,
+      overLinkCount: over.links.length,
+      underLinkCount: under.links.length,
+      headOnOver: over.headOnPass,
+      headOnUnder: under.headOnPass,
+      drawableTotal: over.drawable + under.drawable,
+      slidingVisMode: over.visMode,
+      activeBridgeCells: over.bridges,
+      lastSteer: this.lastSteer,
+      flags: { ...this.renderFlags },
+      expectedLinks: Math.max(0, over.L - 1),
+      missedLinks: [...over.missedLinks],
+      headBodyGap:
+        over.headOnPass &&
+        over.L > 1 &&
+        !over.links.includes(1) &&
+        !under.links.includes(1),
+      topoVisMismatch: over.linkAccounting.topoVisMismatch,
+      unaccountedLinks: unaccounted,
+    };
+    this.renderDiag.ring(snapshot);
+    const fail = this.renderDiag.detectAndCapture(snapshot, this.renderFlags);
+    if (fail && this.renderFlags.logPipeline) {
+      console.warn("[snacky render failure]", fail.reason, snapshot);
+    }
+  }
+
+  /** Export rolling diagnostics / failure JSON (developer). */
+  exportRenderDiagnostics() {
+    return this.renderDiag.exportJson();
+  }
+
+  clearRenderDiagnostics() {
+    this.renderDiag.clearFailure();
+  }
+
+  /** Deterministic draw plan for render regression tests (no canvas). */
+  planTrainDrawForTest(pass: "under" | "over", flags?: Partial<RenderDebugFlags>) {
+    const f = { ...readRenderDebugFlags(), ...flags };
+    return this.planTrainDraw(pass, f);
+  }
+
   private render() {
+    if (this.renderDiag.isPaused) return;
+    if (this.phase === "playing" && this.sliding) this.syncSlideToAnimation();
     const { ctx, W, H, cs } = this;
+    this.renderFrame++;
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     ctx.save();
     if (this.shake > 0) {
@@ -2361,6 +3413,7 @@ export class SnackyEngine {
       ctx.translate(0, nudge);
     }
 
+    // Layer 0 — background track (snake draws later, above these)
     this.drawGrass();
     this.drawRoads();
     this.drawDots();
@@ -2394,10 +3447,26 @@ export class SnackyEngine {
       this.drawCrate(c.cell, c.k, c.count, 1 + u * 0.25 - u * u * 0.9, 1 - u);
     }
 
+    const clipPath = this.trainClipPath();
+    this.renderFlags = readRenderDebugFlags();
+    const noDe = this.renderFlags.noDeadEndClip;
+    const noBridge = this.renderFlags.noBridgeClip;
+
+    const drawUnder = () => {
+      this.ctx.save();
+      if (!noDe) this.clipTrainAtDeadEnds(clipPath);
+      this.drawTrain("under");
+      this.ctx.restore();
+    };
     // Parts of the train under a bridge are drawn first, then the deck covers them, then everything else.
-    this.clipUnderBridges(() => this.drawTrain("under"));
+    if (noBridge) drawUnder();
+    else this.clipUnderBridges(drawUnder);
     this.drawBridgeDecks();
+    this.ctx.save();
+    if (!noDe) this.clipTrainAtDeadEnds(clipPath);
     this.drawTrain("over");
+    this.ctx.restore();
+    this.recordRenderDiagnostics();
     this.drawMagnet();
 
     for (const p of this.particles) {

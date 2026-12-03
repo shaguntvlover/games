@@ -21,11 +21,15 @@ function rng(seed) {
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
+function cratePaletteSize(n) {
+  if (n < 20) return 5;
+  if (n < 45) return 6;
+  return 7;
+}
+
 function params(n) {
-  // 2 or 3 crate stations. A station shows one color at a time and is replaced by its next color
-  // once the current color is fully delivered, so there are always more colors than stations.
-  const colors = n <= 10 ? 3 : n <= 40 ? 4 : 5;
-  const stations = colors === 5 ? 3 : 2;
+  const colors = Math.min(cratePaletteSize(n), 7);
+  const stations = colors >= 7 ? 3 : colors >= 6 ? 3 : 2;
   const per = n <= 12 ? 2 : n <= 40 ? 3 : 2;
   const mc = clamp(3 + Math.floor(n / 40), 3, 4); // maze cells across
   const mr = clamp(4 + Math.floor(n / 22), 4, 6); // maze cells down

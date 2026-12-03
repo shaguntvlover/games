@@ -38,15 +38,26 @@ function rng(seed) {
 
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 
-// Difficulty ramps up one notch at a time over levels 1 to 60. Level 1 is the baseline: 3 colors, 6 fruit,
-// 3 crates per station, 1 tight ring, 2 bridges, 1 gate. Everything below only ever grows.
+/** Distinct crate fruit ids on a level (0..6; golden is not a crate color). */
+const CRATE_FRUITS = 7;
+
+function cratePaletteSize(n) {
+  if (n < 20) return 5;
+  if (n < 45) return 6;
+  return 7;
+}
+
+// Difficulty ramps over levels 1–60. Each level uses at least 5 of the 7 crate fruit types when possible.
 function params(n) {
   const d = (n - 1) / 59; // 0 at level 1, 1 at level 60
+  const colors = Math.min(cratePaletteSize(n), CRATE_FRUITS);
+  const stations = colors >= 7 ? 3 : 2;
+  const queue = colors >= 6 ? 4 : 3;
   return {
-    colors: n < 30 ? 3 : 4,
-    stations: 2,
+    colors,
+    stations,
     fruit: 6 + Math.floor(d * 7), // 6 up to 13 fruit on the field at the start
-    queue: n < 40 ? 3 : 4,
+    queue,
     rings: n < 20 ? 1 : n < 45 ? 2 : 3,
     bridges: n < 30 ? 2 : 3,
     gates: n < 20 ? 1 : n < 40 ? 2 : 3,
@@ -102,18 +113,32 @@ function bodyTraps(L, path) {
   return traps;
 }
 
-// Crate queues per station. Every color shows up at least once, colors can repeat, and the same
-// color never sits twice in a row in one queue.
+// Crate queues per station. Every color 0..colors-1 appears at least once; no adjacent duplicates.
 function makeQueues(colors, stations, len, rnd) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+  if (stations * len < colors) return null;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const slots = [];
+    for (let j = 0; j < stations; j++) for (let i = 0; i < len; i++) slots.push([j, i]);
+    for (let i = slots.length - 1; i > 0; i--) {
+      const k = Math.floor(rnd() * (i + 1));
+      [slots[i], slots[k]] = [slots[k], slots[i]];
+    }
+    const grid = Array.from({ length: stations }, () => Array(len).fill(-1));
+    for (let c = 0; c < colors; c++) {
+      const [j, i] = slots[c];
+      grid[j][i] = c;
+    }
     const queues = [];
     for (let j = 0; j < stations; j++) {
       const q = [];
       for (let i = 0; i < len; i++) {
-        let k;
-        do k = Math.floor(rnd() * colors);
-        while (q.length && q[q.length - 1] === k);
+        let k = grid[j][i];
+        if (k < 0) {
+          do k = Math.floor(rnd() * colors);
+          while (q.length && q[q.length - 1] === k);
+        }
         q.push(k);
+        grid[j][i] = k;
       }
       queues.push(q);
     }
@@ -310,16 +335,16 @@ function candidate(n, rnd) {
   return { cols, rows, grid, start: xy(start), fruit, crates, bridges, gates, boards, par: 0 };
 }
 
-// Level 1 is kept exactly as it is, as the baseline every later level builds on.
 const existing = JSON.parse(readFileSync(new URL("../lib/snacky/levels-complex.json", import.meta.url), "utf8"));
 // Progress is saved after every level, so a killed run picks up where it stopped.
 const PARTIAL = "/tmp/complex_partial.json";
-const levels = existsSync(PARTIAL) ? JSON.parse(readFileSync(PARTIAL, "utf8")) : [existing[0]];
-console.log(`starting from level ${levels.length + 1}, level 1 kept with par ${existing[0].par}`);
+const keepL1 = process.argv.includes("--keep-level-1");
+const levels = existsSync(PARTIAL) ? JSON.parse(readFileSync(PARTIAL, "utf8")) : keepL1 ? [existing[0]] : [];
+console.log(`starting from level ${levels.length + 1}${keepL1 ? `, level 1 kept (par ${existing[0].par})` : ""}`);
 // Worker mode: `node gen-complex-levels.mjs 60 --only 44,52` builds just those levels and saves each one to
 // /tmp/complex_level_N.json, so several workers can run side by side. No previous level is needed there.
 const only = process.argv[3] === "--only" ? process.argv[4].split(",").map(Number) : null;
-let prevPar = only ? 0 : levels[levels.length - 1].par;
+let prevPar = only || levels.length === 0 ? 0 : levels[levels.length - 1].par;
 const t0 = Date.now();
 const todo = only ?? Array.from({ length: Math.max(0, COUNT - levels.length) }, (_, i) => levels.length + 1 + i);
 for (const n of todo) {

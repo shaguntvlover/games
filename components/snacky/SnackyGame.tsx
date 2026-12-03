@@ -168,6 +168,9 @@ export default function SnackyGame() {
 
     useMaze(standardMaze() ? "standard" : "complex");
     const engine = new SnackyEngine(canvas, (phase, s) => {
+      if (phase === "playing" || phase === "paused") {
+        setView(phase);
+      }
       if (phase === "menu") {
         if (viewRef.current !== "levels") setView("menu");
         return;
@@ -232,6 +235,15 @@ export default function SnackyGame() {
     window.addEventListener("orientationchange", fit);
     engine.toMenu(loaded.unlocked);
     engine.mount();
+    if (typeof window !== "undefined") {
+      const w = window as unknown as {
+        snackyPlanTrainDrawForTest?: (pass: "over" | "under") => ReturnType<SnackyEngine["planTrainDrawForTest"]>;
+        snackySteer?: (d: number) => void;
+      };
+      w.snackyPlanTrainDrawForTest = (pass) => engine.planTrainDrawForTest(pass);
+      w.snackySteer = (d) => engine.steer(d);
+      document.body.dataset.snackyEngineReady = "1";
+    }
 
     // Deep link: /snacky?level=12 opens that level directly.
     const wanted = Number(new URLSearchParams(window.location.search).get("level"));
