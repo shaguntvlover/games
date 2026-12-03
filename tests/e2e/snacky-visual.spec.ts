@@ -17,8 +17,12 @@ function countSnakePurple(data: Uint8ClampedArray) {
 test.describe("Snacky canvas rendering", () => {
   test("level 2 — no head/body gap; canvas shows train pigment", async ({ page }) => {
     test.setTimeout(90_000);
-    await page.goto("/snacky?maze=complex&level=2", { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await page.waitForSelector('[data-snacky-engine-ready="1"]', { timeout: 45_000 });
+    await page.goto("/snacky?maze=complex&level=2", { waitUntil: "networkidle", timeout: 60_000 });
+    await page.waitForSelector("canvas.sd-canvas", { timeout: 30_000 });
+    await page.waitForFunction(
+      () => typeof (window as unknown as { snackyPlanTrainDrawForTest?: unknown }).snackyPlanTrainDrawForTest === "function",
+      { timeout: 60_000 },
+    );
 
     const idlePlan = await page.evaluate(() => {
       const w = window as unknown as {
@@ -88,6 +92,11 @@ test.describe("Snacky canvas rendering", () => {
     });
     expect(afterSlide.headBodyGap).toBe(false);
     expect(afterSlide.unaccounted).toBe(0);
+
+    await page.screenshot({
+      path: "test-results/visual-evidence/l2-after-slide.png",
+      fullPage: false,
+    });
 
     const pigment = await page.evaluate(() => {
       const c = document.querySelector("canvas");

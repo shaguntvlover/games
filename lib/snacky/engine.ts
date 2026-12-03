@@ -50,6 +50,13 @@ import {
   RenderDiagnostics,
   type TrainDrawPlanSnapshot,
 } from "./render-diagnostics";
+import {
+  type VisualTrainFrame,
+  extractArcSegment,
+  polylineCumulative,
+  sampleArc,
+  splitPolylineByFlag,
+} from "./visual-train-frame";
 
 export type Phase = "menu" | "playing" | "paused" | "crashed" | "complete";
 type Internal = Phase | "crashing";
@@ -172,25 +179,15 @@ export class SnackyEngine {
   private slideApplied = 0;
   private slideDebugLast = "";
   private renderDebugLast = "";
-  /** One slideTrainDraw per render frame (under + over passes share it). */
-  private slideDrawCache: ReturnType<typeof SnackyEngine.prototype.buildVisualTrain> | undefined;
-  private slideDrawCacheKey = "";
   /** Bumped each slide so acc=0 cache never leaks across swipes. */
   private slideSeq = 0;
   private renderDiag = new RenderDiagnostics();
   private renderFrame = 0;
   private lastSteer = -1;
   private renderFlags: RenderDebugFlags = readRenderDebugFlags();
-  /** Latest arc-length body spacing metrics (geometry diagnostics). */
-  private lastVisualGeometry = {
-    expectedLen: 0,
-    actualLen: 0,
-    pitch: 0,
-    maxSpacingDev: 0,
-    headArc: 0,
-    tailArc: 0,
-    spacings: [] as number[],
-  };
+  /** One immutable visual geometry snapshot per rendered frame (shared by under/over/diag). */
+  private visualFrame: VisualTrainFrame | null = null;
+  private visualFrameKey = "";
   private lastDrawPlan: {
     pass: "under" | "over";
     plan: ReturnType<typeof SnackyEngine.prototype.planTrainDraw>;
@@ -260,6 +257,7 @@ export class SnackyEngine {
       w.snackyClearRenderDiagnostics = () => this.clearRenderDiagnostics();
       w.snackyPlanTrainDrawForTest = (pass: "under" | "over") => this.planTrainDrawForTest(pass);
       w.snackySteer = (d: number) => this.steer(d);
+      document.body.dataset.snackyEngineReady = "1";
     }
     this.running = true;
     this.last = performance.now();
@@ -381,8 +379,8 @@ export class SnackyEngine {
     this.prevPath = this.path(this.s);
     this.slideApplied = 0;
     this.slideSeq++;
-    this.slideDrawCache = undefined;
-    this.slideDrawCacheKey = "";
+    this.visualFrame = null;
+    this.visualFrameKey = "";
   }
 
   private clearSlideTrace() {
@@ -393,8 +391,8 @@ export class SnackyEngine {
     this.slideEndsStop = false;
     this.slideApplied = 0;
     this.slideDebugLast = "";
-    this.slideDrawCache = undefined;
-    this.slideDrawCacheKey = "";
+    this.visualFrame = null;
+    this.visualFrameKey = "";
   }
 
   /**
@@ -432,20 +430,14 @@ export class SnackyEngine {
 
   /** Set localStorage snackyRenderDebug=1 — one line per frame while sliding (over pass). */
   private logRenderDebug(
-    slide: ReturnType<typeof this.slideTrainDraw>,
+    frame: VisualTrainFrame | null,
     parts: number,
     visLen: number,
     linkCount: number,
     under: boolean[],
   ) {
     if (typeof localStorage === "undefined" || localStorage.getItem("snackyRenderDebug") !== "1") return;
-    let lagGap = 0;
-    if (slide && slide.path.length > 1) {
-      for (let i = 0; i < slide.path.length - 1; i++) {
-        if (this.cellStepDir(slide.path[i]!, slide.path[i + 1]!) === null) lagGap++;
-      }
-    }
-    const msg = `slide=${slide ? "yes" : "no"} parts=${parts} vis=${visLen} links=${linkCount} lagPathGaps=${lagGap} under=${under.filter(Boolean).length}/${under.length} cars=${this.s.cars.length}`;
+    const msg = `slide=${this.sliding ? "yes" : "no"} parts=${parts} vis=${visLen} links=${linkCount} measuredLen=${frame?.measuredBodyLen.toFixed(1) ?? "—"} expected=${frame?.expectedBodyLen.toFixed(1) ?? "—"} under=${under.filter(Boolean).length}/${under.length} cars=${this.s.cars.length}`;
     if (msg !== this.renderDebugLast) {
       this.renderDebugLast = msg;
       console.log("[snacky render]", msg);
@@ -769,36 +761,6 @@ export class SnackyEngine {
     return bi < st.cars.length ? st.cars[bi]! : -1;
   }
 
-  private polylineCumulative(pts: { x: number; y: number }[]): number[] {
-    const cum = [0];
-    for (let i = 1; i < pts.length; i++) {
-      const dx = pts[i]!.x - pts[i - 1]!.x;
-      const dy = pts[i]!.y - pts[i - 1]!.y;
-      cum.push(cum[i - 1]! + Math.hypot(dx, dy));
-    }
-    return cum;
-  }
-
-  /** Position at arc length `dist` along a polyline (tail → head). */
-  private sampleArc(pts: { x: number; y: number }[], cum: number[], dist: number): { x: number; y: number } {
-    if (!pts.length) return { x: 0, y: 0 };
-    if (dist <= 0) return { x: pts[0]!.x, y: pts[0]!.y };
-    const end = cum[cum.length - 1]!;
-    if (dist >= end) return { x: pts[pts.length - 1]!.x, y: pts[pts.length - 1]!.y };
-    let lo = 0;
-    let hi = cum.length - 1;
-    while (hi - lo > 1) {
-      const mid = (lo + hi) >> 1;
-      if (cum[mid]! <= dist) lo = mid;
-      else hi = mid;
-    }
-    const seg = cum[hi]! - cum[lo]!;
-    const u = seg > 1e-6 ? (dist - cum[lo]!) / seg : 0;
-    const a = pts[lo]!;
-    const b = pts[hi]!;
-    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u };
-  }
-
   private pushRoutePoint(pts: { x: number; y: number }[], p: { x: number; y: number }) {
     if (!pts.length) {
       pts.push(p);
@@ -808,129 +770,149 @@ export class SnackyEngine {
     if (Math.hypot(p.x - q.x, p.y - q.y) > 0.35) pts.push(p);
   }
 
-  /**
-   * Authoritative travelled route (tail → head). Body samples fixed pitch behind head along this polyline.
-   */
-  private buildRoutePolyline(): { pts: { x: number; y: number }[]; cum: number[] } {
+  /** Logical cells tail → head as centre polyline (adjacent track tiles only). */
+  private pathCellsToRouteTailHead(cells: number[]): { x: number; y: number }[] {
+    const pts: { x: number; y: number }[] = [];
+    for (let i = cells.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(cells[i]!));
+    return pts;
+  }
+
+  private buildRoutePolyline(): {
+    pts: { x: number; y: number }[];
+    cum: number[];
+    /** Arc length to the animated head (may be before a forward track extension). */
+    headArc: number;
+  } {
     const pts: { x: number; y: number }[] = [];
     if (this.sliding && this.slideStart && this.slideSteps.length && this.slideCells.length) {
-      const startPath = this.path(this.slideStart);
-      for (let i = startPath.length - 1; i >= 1; i--) this.pushRoutePoint(pts, this.center(startPath[i]!));
+      const cur = this.path(this.s);
+      for (let i = cur.length - 1; i >= 1; i--) this.pushRoutePoint(pts, this.center(cur[i]!));
       const n = this.slideSteps.length;
       const f = this.headSlideT();
       const u = Math.min(f * n, Math.max(0, n - 1e-9));
       const seg = Math.min(Math.floor(u), Math.max(0, this.slideCells.length - 2));
       const lt = u - seg;
       const t = this.moveEase ? this.easeOut(lt) : this.easeInOut(lt);
-      for (let s = 1; s <= seg; s++) this.pushRoutePoint(pts, this.center(this.slideCells[s]!));
+      for (let s = 0; s <= seg; s++) this.pushRoutePoint(pts, this.center(this.slideCells[s]!));
       const cellA = this.slideCells[seg]!;
       const cellB = this.slideCells[seg + 1] ?? cellA;
       this.pushRoutePoint(pts, this.lerpTrack(cellA, cellB, t));
+      let cum = polylineCumulative(pts);
+      let headArc = cum[cum.length - 1]!;
+      if (t < 1 - 1e-4 && cellB !== cellA) {
+        this.pushRoutePoint(pts, this.center(cellB));
+        cum = polylineCumulative(pts);
+      }
+      return { pts, cum, headArc };
     } else {
-      const cur = this.path(this.s);
+      const logical = this.path(this.s);
       const headT = this.headSlideT();
       if (headT < 1 - 1e-4 && this.prevPath.length) {
-        const prev = this.prevPath;
-        for (let i = prev.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(prev[i]!));
-        this.pushRoutePoint(pts, this.lerpTrack(prev[0] ?? cur[0]!, cur[0]!, headT));
+        for (let i = this.prevPath.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(this.prevPath[i]!));
+        this.pushRoutePoint(pts, this.lerpTrack(this.prevPath[0] ?? logical[0]!, logical[0]!, headT));
       } else {
-        for (let i = cur.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(cur[i]!));
+        for (let i = logical.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(logical[i]!));
       }
     }
-    if (pts.length < 2) {
-      const fallback = this.path(this.sliding && this.slideStart ? this.slideStart : this.s);
-      for (let i = fallback.length - 1; i >= 0; i--) this.pushRoutePoint(pts, this.center(fallback[i]!));
-    }
-    const cum = this.polylineCumulative(pts);
-    return { pts, cum };
+    const cum = polylineCumulative(pts);
+    return { pts, cum, headArc: cum[cum.length - 1]! };
   }
 
-  /**
-   * One visual path per frame: head on route tip, each segment `pitch` behind on the same polyline.
-   * Gameplay path(this.s) fixes part count; fruit colors from logical cars only.
-   */
-  private buildVisualTrain(): {
-    vis: { x: number; y: number }[];
-    /** Road tile each part occupies (from gameplay state, not animation endpoints). */
-    path: number[];
-    te: number[];
-    linkA: number[];
-    linkB: number[];
-    /** Fruit color per vis index (index 0 unused); from the snapshot that matches that segment's lag. */
-    carByPart: number[];
-    dir: number;
-  } | null {
+  private legPassesUnder(a: { x: number; y: number }, b: { x: number; y: number }): boolean {
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2;
+    const mid = this.cellAt(mx, my);
+    if (mid < 0 || this.L.bridge[mid]! < 0) return false;
+    const dx = Math.abs(b.x - a.x);
+    const dy = Math.abs(b.y - a.y);
+    const axis = dx >= dy ? 0 : 1;
+    return axis !== this.L.bridge[mid]!;
+  }
+
+  private headPassesUnder(frame: VisualTrainFrame): boolean {
+    if (frame.vis.length >= 2) return this.legPassesUnder(frame.vis[1]!, frame.vis[0]!);
+    const c = frame.path[0] ?? this.cellAt(frame.vis[0]!.x, frame.vis[0]!.y);
+    if (c < 0 || this.L.bridge[c]! < 0) return false;
+    const axis = frame.dir % 2 === 1 ? 0 : 1;
+    return axis !== this.L.bridge[c]!;
+  }
+
+  private ensureVisualFrame(): VisualTrainFrame | null {
+    const key = `${this.renderFrame}:${this.slideSeq}:${this.acc.toFixed(4)}:${this.settleT.toFixed(3)}`;
+    if (key === this.visualFrameKey && this.visualFrame) return this.visualFrame;
+    this.visualFrameKey = key;
+    this.visualFrame = this.buildVisualTrainFrame();
+    return this.visualFrame;
+  }
+
+  private buildVisualTrainFrame(): VisualTrainFrame | null {
     if (this.sliding) this.syncSlideToAnimation();
     const logical = this.path(this.s);
     const N = logical.length;
     if (N < 1) return null;
 
-    let { pts, cum } = this.buildRoutePolyline();
+    let { pts, cum, headArc } = this.buildRoutePolyline();
     if (!pts.length) return null;
 
     const pitch = this.cs;
-    const needLen = Math.max(0, (N - 1) * pitch);
-    let headArc = cum[cum.length - 1]!;
-    if (headArc < needLen && pts.length >= 2) {
-      const extra = needLen - headArc;
-      const a = pts[0]!;
-      const b = pts[1]!;
-      const dx = a.x - b.x;
-      const dy = a.y - b.y;
-      const len = Math.hypot(dx, dy) || 1;
-      pts = [{ x: a.x + (dx / len) * extra, y: a.y + (dy / len) * extra }, ...pts];
-      cum = this.polylineCumulative(pts);
-      headArc = cum[cum.length - 1]!;
+    const expectedBodyLen = Math.max(0, (N - 1) * pitch);
+    if (headArc + 1e-3 < expectedBodyLen) {
+      const prepended: { x: number; y: number }[] = [];
+      const history = [
+        this.sliding && this.slideStart ? this.path(this.slideStart) : null,
+        this.prevPath.length ? this.prevPath : null,
+      ].filter(Boolean) as number[][];
+      for (const cells of history) {
+        for (let i = cells.length - 1; i >= 0; i--) {
+          const c = this.center(cells[i]!);
+          if (pts.length && Math.hypot(c.x - pts[0]!.x, c.y - pts[0]!.y) < 0.4) continue;
+          prepended.unshift(c);
+          const padLen = polylineCumulative(prepended)[prepended.length - 1]!;
+          if (headArc + padLen >= expectedBodyLen - 1e-3) {
+            pts = [...prepended, ...pts];
+            cum = polylineCumulative(pts);
+            headArc += padLen;
+            prepended.length = 0;
+            break;
+          }
+        }
+        if (headArc >= expectedBodyLen - 1e-3) break;
+      }
     }
-    const tailArc = Math.max(0, headArc - (N - 1) * pitch);
 
     const vis: { x: number; y: number }[] = [];
     const path: number[] = [];
     const te: number[] = [];
-    const linkA: number[] = [];
-    const linkB: number[] = [];
     const carByPart: number[] = [];
+    const fruitPos: { x: number; y: number }[] = [];
     const spacings: number[] = [];
     let maxSpacingDev = 0;
+    let measuredBodyLen = 0;
 
-    const gp = logical;
     for (let i = 0; i < N; i++) {
-      const p = this.sampleArc(pts, cum, headArc - i * pitch);
+      const p = sampleArc(pts, cum, headArc - i * pitch);
       vis.push(p);
       const at = this.cellAt(p.x, p.y);
-      path.push(at >= 0 ? at : gp[Math.min(i, gp.length - 1)]!);
+      path.push(at >= 0 ? at : logical[Math.min(i, N - 1)]!);
       carByPart.push(i === 0 ? -1 : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
       if (i > 0) {
         const d = Math.hypot(p.x - vis[i - 1]!.x, p.y - vis[i - 1]!.y);
         spacings.push(d);
+        measuredBodyLen += d;
         if (pitch > 1e-3) maxSpacingDev = Math.max(maxSpacingDev, Math.abs(d - pitch) / pitch);
+        fruitPos.push(sampleArc(pts, cum, headArc - (i - 0.5) * pitch));
       }
-    }
-
-    for (let i = 0; i < N; i++) {
       te.push(0);
-      if (i > 0 && this.cellStepDir(path[i - 1]!, path[i]!) !== null) {
-        const c0 = this.center(path[i - 1]!);
-        const c1 = this.center(path[i]!);
-        const leg = Math.hypot(c1.x - c0.x, c1.y - c0.y) || 1;
-        const along = Math.hypot(vis[i]!.x - c0.x, vis[i]!.y - c0.y) / leg;
-        te[i] = clamp(along, 0, 1);
-      }
     }
 
+    const links: VisualTrainFrame["links"] = [];
     for (let i = 1; i < N; i++) {
-      let a = path[i - 1]!;
-      let b = path[i]!;
-      if (this.cellStepDir(a, b) === null) {
-        const ca = this.cellAt(vis[i - 1]!.x, vis[i - 1]!.y);
-        const cb = this.cellAt(vis[i]!.x, vis[i]!.y);
-        if (ca >= 0 && cb >= 0 && this.cellStepDir(ca, cb) !== null) {
-          a = ca;
-          b = cb;
-        }
-      }
-      linkA[i] = a;
-      linkB[i] = b;
+      const d0 = headArc - i * pitch;
+      const d1 = headArc - (i - 1) * pitch;
+      const poly = extractArcSegment(pts, cum, d0, d1);
+      const legs = splitPolylineByFlag(poly, (leg) => this.legPassesUnder(poly[leg]!, poly[leg + 1]!));
+      const under = legs.some((l) => l.under);
+      links.push({ i, polyline: poly, under, partA: i - 1, partB: i, legs });
     }
 
     let dir = this.dir;
@@ -940,22 +922,101 @@ export class SnackyEngine {
       const u = Math.min(f * n, Math.max(0, n - 1e-9));
       const headSeg = Math.min(Math.floor(u), n - 1);
       dir = this.slideDirs[headSeg] ?? this.dir;
-    } else if (gp.length > 1) {
-      const d = this.cellStepDir(gp[1]!, gp[0]!);
+    } else if (logical.length > 1) {
+      const d = this.cellStepDir(logical[1]!, logical[0]!);
       if (d !== null) dir = d;
     }
 
-    this.lastVisualGeometry = {
-      expectedLen: (N - 1) * pitch,
-      actualLen: headArc - tailArc,
+    return {
+      logicalLen: N,
       pitch,
+      measuredBodyLen,
+      expectedBodyLen,
+      routeArcLen: headArc,
       maxSpacingDev,
-      headArc,
-      tailArc,
       spacings,
+      vis,
+      path,
+      te,
+      carByPart,
+      dir,
+      links,
+      fruitPos,
+      headArc,
+      routePts: pts,
+      routeCum: cum,
     };
+  }
 
-    return { vis, path, te, linkA, linkB, carByPart, dir };
+  private strokeRoutePolyline(
+    ctx: CanvasRenderingContext2D,
+    poly: { x: number; y: number }[],
+    lineWidth: number,
+    offsetY = 0,
+  ) {
+    if (poly.length < 2) return;
+    ctx.beginPath();
+    ctx.moveTo(poly[0]!.x, poly[0]!.y + offsetY);
+    for (let k = 1; k < poly.length; k++) ctx.lineTo(poly[k]!.x, poly[k]!.y + offsetY);
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+
+  private visForPass(frame: VisualTrainFrame, pass: "under" | "over") {
+    return frame.vis.map((v, i) => ({
+      x: v.x,
+      y: v.y + (pass === "over" ? this.bridgeArcDy(frame.path[i]!, frame.te[i]!) : 0),
+    }));
+  }
+
+  private polylineForPass(poly: { x: number; y: number }[], pass: "under" | "over") {
+    if (pass === "under") return poly.map((p) => ({ x: p.x, y: p.y }));
+    return poly.map((p) => {
+      const c = this.cellAt(p.x, p.y);
+      const arc = c >= 0 ? this.bridgeArcDy(c, 0.5) : 0;
+      return { x: p.x, y: p.y + arc };
+    });
+  }
+
+  private retractLinkPoly(
+    pts: { x: number; y: number }[],
+    partA: number,
+    partB: number,
+    lineWidth: number,
+  ): { x: number; y: number }[] {
+    const out = pts.map((p) => ({ ...p }));
+    if (out.length < 2) return out;
+    const cap = lineWidth * 0.5;
+    const intoA = this.cellStepDir(partB, partA);
+    if (intoA !== null && partA >= 0 && !this.hasFloorNeighbor(partA, intoA)) {
+      this.retractStrokeCap(out, 0, 1, cap);
+    }
+    const intoB = this.cellStepDir(partA, partB);
+    if (intoB !== null && partB >= 0 && !this.hasFloorNeighbor(partB, intoB)) {
+      this.retractStrokeCap(out, out.length - 1, out.length - 2, cap);
+    }
+    return out;
+  }
+
+  private polylineMidpoint(pts: { x: number; y: number }[]) {
+    if (pts.length < 2) return pts[0] ?? { x: 0, y: 0 };
+    let total = 0;
+    for (let i = 1; i < pts.length; i++) {
+      total += Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y);
+    }
+    const half = total * 0.5;
+    let acc = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1]!;
+      const b = pts[i]!;
+      const seg = Math.hypot(b.x - a.x, b.y - a.y);
+      if (acc + seg >= half) {
+        const u = seg > 1e-6 ? (half - acc) / seg : 0;
+        return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u };
+      }
+      acc += seg;
+    }
+    return pts[pts.length - 1]!;
   }
 
   private segmentSlideT(i: number, headT: number) {
@@ -975,36 +1036,6 @@ export class SnackyEngine {
 
   private path(s: State) {
     return [s.head, ...s.body];
-  }
-
-  /** Cached arc-length visual per animation tick while sliding. */
-  private slideTrainDraw(): ReturnType<typeof this.buildVisualTrain> {
-    if (!this.sliding) {
-      this.slideDrawCache = undefined;
-      this.slideDrawCacheKey = "";
-      return null;
-    }
-    const key = `${this.slideSeq}:${this.acc.toFixed(4)}`;
-    if (this.slideDrawCacheKey === key && this.slideDrawCache !== undefined) {
-      const c = this.slideDrawCache;
-      if (c && c.path.length >= 1 && c.vis.length >= 1) return c;
-    }
-    const slide = this.buildVisualTrain();
-    this.slideDrawCacheKey = key;
-    this.slideDrawCache = slide;
-    return slide;
-  }
-
-  private idleTrainVis(cur: number[], headT: number, pass: "under" | "over", noInterp: boolean) {
-    const vis: { x: number; y: number }[] = [];
-    for (let i = 0; i < cur.length; i++) {
-      const fi = noInterp ? 1 : i === 0 ? headT : this.segmentSlideT(i, headT);
-      const oldCell = this.prevPath[Math.min(i, this.prevPath.length - 1)]!;
-      const p = noInterp ? this.center(cur[i]!) : this.lerpTrack(oldCell, cur[i]!, fi);
-      const arc = pass === "over" ? this.bridgeArcDy(cur[i]!, noInterp ? 1 : fi) : 0;
-      vis.push({ x: p.x, y: p.y + arc });
-    }
-    return vis;
   }
 
   /**
@@ -1285,22 +1316,12 @@ export class SnackyEngine {
     const pause = this.slideEndsStop && (onJunctionDot || last.delivered > 0);
     const lastDir = this.slideDirs[this.slideDirs.length - 1];
     if (lastDir !== undefined) this.dir = lastDir;
-    const settlePrev =
-      pause && this.slideCells.length >= 2
-        ? (() => {
-            const p = this.path(this.s);
-            const out = p.slice();
-            out[0] = this.slideCells[this.slideCells.length - 2] ?? p[0]!;
-            for (let i = 1; i < out.length; i++) {
-              out[i] = p[Math.min(i, p.length - 1)]!;
-            }
-            return out;
-          })()
-        : null;
     this.clearSlideTrace();
     this.sliding = false;
     this.acc = 0;
-    this.prevPath = settlePrev ?? this.path(this.s);
+    this.prevPath = this.path(this.s);
+    this.visualFrame = null;
+    this.visualFrameKey = "";
     if (this.done()) {
       this.win();
       return;
@@ -2850,49 +2871,20 @@ export class SnackyEngine {
   }
 
   /** 0 = moving horizontally, 1 = vertically (matches bridge deck axis). */
-  private travelAxisAt(
-    i: number,
-    cur: number[],
-    slide: ReturnType<typeof this.slideTrainDraw>,
-  ): number {
-    const axisFromStep = (a: number, b: number): number | null => {
-      const d = this.cellStepDir(a, b);
-      if (d === null) return null;
-      return d === 1 || d === 3 ? 0 : 1;
-    };
-    if (slide) {
-      if (i >= 1 && slide.linkA[i] !== undefined && slide.linkB[i] !== undefined) {
-        const ax = axisFromStep(slide.linkA[i]!, slide.linkB[i]!);
-        if (ax !== null) return ax;
-      }
-      if (i === 0 && slide.linkA[1] !== undefined && slide.linkB[1] !== undefined) {
-        const ax = axisFromStep(slide.linkB[1]!, slide.linkA[1]!);
-        if (ax !== null) return ax;
-      }
-      const d = slide.dir;
-      return d % 2 === 1 ? 0 : 1;
-    }
+  private travelAxisAt(i: number, cur: number[]): number {
     const cols = this.L.cols;
     const sameRow = (a: number, b: number) => Math.floor(a / cols) === Math.floor(b / cols);
     const cell = cur[i]!;
     let prev: number;
     if (i > 0 && this.cellStepDir(cur[i - 1]!, cell) !== null) prev = cur[i - 1]!;
-    else if (i > 0) {
-      const gp = this.path(this.s);
-      prev = gp[Math.min(i, gp.length - 1)] ?? cell;
-    } else if (cur.length > 1 && this.cellStepDir(cur[1]!, cell) !== null) prev = cur[1]!;
+    else if (cur.length > 1 && this.cellStepDir(cur[1]!, cell) !== null) prev = cur[1]!;
     else prev = this.prevPath[0] ?? cell;
     if (prev !== cell) return sameRow(prev, cell) ? 0 : 1;
     return this.dir % 2 === 1 ? 0 : 1;
   }
 
-  /** Is part i passing UNDER a bridge deck at its drawn position / motion? */
-  private isUnder(
-    cur: number[],
-    i: number,
-    slide: ReturnType<typeof this.slideTrainDraw>,
-    vis?: { x: number; y: number }[],
-  ): boolean {
+  /** Is part i passing UNDER a bridge deck (logical fallback draw only). */
+  private isUnder(cur: number[], i: number, vis?: { x: number; y: number }[]): boolean {
     let cell = cur[i]!;
     if (vis?.[i]) {
       const at = this.cellAt(vis[i]!.x, vis[i]!.y);
@@ -2900,148 +2892,137 @@ export class SnackyEngine {
     }
     const over = this.L.bridge[cell];
     if (over < 0) return false;
-    return this.travelAxisAt(i, cur, slide) !== over;
-  }
-
-  /** Whether body link i travels under a bridge (motion + visible midpoint), not lag tile alone. */
-  private linkPassesUnder(
-    i: number,
-    cur: number[],
-    slide: ReturnType<typeof this.slideTrainDraw> | null,
-    vis: { x: number; y: number }[],
-  ): boolean {
-    const pair = this.resolveLinkCells(i, cur, cur, slide);
-    if (!pair) return false;
-    const [a, b] = pair;
-    const step = this.cellStepDir(a, b);
-    if (step === null) return false;
-    const axis = step === 1 || step === 3 ? 0 : 1;
-    for (const cell of [a, b]) {
-      const over = this.L.bridge[cell];
-      if (over >= 0 && axis !== over) return true;
-    }
-    const mx = (vis[i - 1]!.x + vis[i]!.x) / 2;
-    const my = (vis[i - 1]!.y + vis[i]!.y) / 2;
-    const mid = this.cellAt(mx, my);
-    if (mid < 0) return false;
-    const over = this.L.bridge[mid];
-    if (over < 0) return false;
-    return axis !== over;
-  }
-
-  /** Per-index road cells aligned with vis[] (same length as draw plan). */
-  private trainTopoPath(slide: ReturnType<typeof this.slideTrainDraw>, cur: number[]) {
-    return cur;
-  }
-
-  /** Resolve link endpoints: prefer slide motion pair, then adjacent cur, then synced gameplay. */
-  private resolveLinkCells(
-    i: number,
-    cur: number[],
-    topo: number[],
-    slide: ReturnType<typeof this.slideTrainDraw> | null,
-  ): [number, number] | null {
-    if (slide) {
-      const a = slide.linkA[i];
-      const b = slide.linkB[i];
-      if (a !== undefined && b !== undefined && this.cellStepDir(a, b) !== null) return [a, b];
-    }
-    if (i > 0 && i < cur.length) {
-      const a = cur[i - 1]!;
-      const b = cur[i]!;
-      if (this.cellStepDir(a, b) !== null) return [a, b];
-    }
-    const gp = this.path(this.s);
-    if (i < gp.length && i - 1 >= 0) {
-      const a = gp[i - 1]!;
-      const b = gp[i]!;
-      if (this.cellStepDir(a, b) !== null && gp.length === cur.length) return [a, b];
-    }
-    return null;
+    return this.travelAxisAt(i, cur) !== over;
   }
 
   private planTrainDraw(pass: "under" | "over", flags: RenderDebugFlags) {
     const logicalPath = this.path(this.s);
     const headT = this.headSlideT();
-    let visMode: TrainDrawPlanSnapshot["slidingVisMode"] = "idle";
-    let slide: ReturnType<typeof this.buildVisualTrain> = null;
-    if (!flags.rawGeometry && !flags.noInterp) {
-      slide = this.sliding ? this.slideTrainDraw() : this.buildVisualTrain();
-      if (!slide) slide = this.buildVisualTrain();
-    }
-    let cur = logicalPath;
-    let vis: { x: number; y: number }[];
-    let drawDir = this.dir;
-    if (slide) {
-      visMode = this.sliding ? "slide" : "idle";
-      cur = slide.path;
-      vis = slide.vis.map((v, i) => ({
-        x: v.x,
-        y: v.y + (pass === "over" ? this.bridgeArcDy(slide.path[i]!, slide.te[i]!) : 0),
-      }));
-      drawDir = slide.dir;
-    } else {
-      cur = logicalPath;
-      vis = cur.map((c) => this.center(c));
-      visMode = "fallback";
-    }
-    const L = cur.length;
-    const topo = this.trainTopoPath(slide, cur).slice(0, L);
-    const under = cur.map((_, i) => this.isUnder(cur, i, slide, vis));
-    const drawing = pass === "under";
-    const linkCell = (i: number): [number, number] => {
-      const resolved = this.resolveLinkCells(i, cur, topo, slide);
-      if (resolved) return resolved;
-      return [cur[i - 1]!, cur[i]!];
-    };
-    const links: number[] = [];
-    const missedLinks: number[] = [];
-    for (let i = 1; i < L; i++) {
-      const pair = this.resolveLinkCells(i, cur, topo, slide);
-      if (!pair) {
-        missedLinks.push(i);
-        continue;
-      }
-      const linkUnder = this.linkPassesUnder(i, cur, slide, vis);
-      if (linkUnder !== drawing) continue;
-      links.push(i);
-    }
-    const headOnPass = L >= 1 && under[0] === drawing;
     const bridges: number[] = [];
     for (let c = 0; c < this.L.bridge.length; c++) {
-      if (this.L.bridge[c] >= 0) bridges.push(c);
+      if (this.L.bridge[c]! >= 0) bridges.push(c);
     }
+    const expectedLinks = Math.max(0, logicalPath.length - 1);
+
+    if (flags.rawGeometry || flags.noInterp) {
+      const cur = logicalPath;
+      const vis = cur.map((c) => this.center(c));
+      const L = cur.length;
+      const under = cur.map((_, i) => this.isUnder(cur, i, vis));
+      const drawing = pass === "under";
+      const links: number[] = [];
+      for (let i = 1; i < L; i++) {
+        const linkUnder = under[i - 1]! || under[i]!;
+        if (linkUnder === drawing) links.push(i);
+      }
+      const headOnPass = L >= 1 && under[0] === drawing;
+      return {
+        logicalPath,
+        cur,
+        topo: cur,
+        vis,
+        under,
+        links,
+        L,
+        drawDir: this.dir,
+        headOnPass,
+        drawable: links.length + (headOnPass ? 1 : 0),
+        visMode: "fallback" as const,
+        bridges,
+        headT,
+        missedLinks: [] as number[],
+        linkAccounting: {
+          expectedLinks,
+          missedLinks: [] as number[],
+          headBodyGap: false,
+          orphanUnderParts: under.filter(Boolean).length,
+          topoVisMismatch: 0,
+        },
+        maxSpacingDev: 0,
+        expectedVisualLen: 0,
+        actualVisualLen: 0,
+      };
+    }
+
+    const frame = this.ensureVisualFrame();
+    if (!frame) {
+      const vis: { x: number; y: number }[] = [];
+      return {
+        logicalPath,
+        cur: logicalPath,
+        topo: logicalPath,
+        vis,
+        under: [] as boolean[],
+        links: [] as number[],
+        L: 0,
+        drawDir: this.dir,
+        headOnPass: false,
+        drawable: 0,
+        visMode: "fallback" as const,
+        bridges,
+        headT,
+        missedLinks: [] as number[],
+        linkAccounting: {
+          expectedLinks,
+          missedLinks: [] as number[],
+          headBodyGap: false,
+          orphanUnderParts: 0,
+          topoVisMismatch: 0,
+        },
+        maxSpacingDev: 0,
+        expectedVisualLen: 0,
+        actualVisualLen: 0,
+      };
+    }
+
+    const vis = this.visForPass(frame, pass);
+    const cur = frame.path;
+    const L = frame.logicalLen;
+    const headUnder = this.headPassesUnder(frame);
+    const under = frame.vis.map((_, i) => {
+      if (i === 0) return headUnder;
+      return frame.links[i - 1]!.under;
+    });
+    const drawing = pass === "under";
+    const links: number[] = [];
+    const missedLinks: number[] = [];
+    for (const link of frame.links) {
+      if (link.polyline.length < 2) {
+        missedLinks.push(link.i);
+        continue;
+      }
+      const onPass = link.legs.some((leg) => leg.under === drawing);
+      if (onPass) links.push(link.i);
+    }
+    const headOnPass = L >= 1 && (pass === "under" ? headUnder : !headUnder);
     const drawable = links.length + (headOnPass ? 1 : 0);
-    const expectedLinks = Math.max(0, L - 1);
-    let linkAccounting = {
-      expectedLinks,
-      missedLinks,
-      headBodyGap: false,
-      orphanUnderParts: 0,
-      topoVisMismatch: 0,
-    };
-    if (expectedLinks > 0) {
-      linkAccounting.orphanUnderParts = under.filter(Boolean).length;
-    }
+    const headBodyGap =
+      headOnPass && L > 1 && !links.includes(1) && !frame.links.some((l) => l.i === 1 && l.under);
     return {
       logicalPath,
       cur,
-      topo,
+      topo: cur,
       vis,
       under,
       links,
       L,
-      drawDir,
+      drawDir: frame.dir,
       headOnPass,
       drawable,
-      visMode,
+      visMode: this.sliding ? ("slide" as const) : ("idle" as const),
       bridges,
       headT,
       missedLinks,
-      linkAccounting,
-      maxSpacingDev: this.lastVisualGeometry.maxSpacingDev,
-      expectedVisualLen: this.lastVisualGeometry.expectedLen,
-      actualVisualLen: this.lastVisualGeometry.actualLen,
+      linkAccounting: {
+        expectedLinks,
+        missedLinks,
+        headBodyGap,
+        orphanUnderParts: under.filter(Boolean).length,
+        topoVisMismatch: 0,
+      },
+      maxSpacingDev: frame.maxSpacingDev,
+      expectedVisualLen: frame.expectedBodyLen,
+      actualVisualLen: frame.measuredBodyLen,
     };
   }
 
@@ -3051,7 +3032,7 @@ export class SnackyEngine {
     const vis = cur.map((c) => this.center(c));
     if (!vis.length) return;
     this.headPos = vis[0]!;
-    const under = cur.map((_, i) => this.isUnder(cur, i, null, vis));
+    const under = cur.map((_, i) => this.isUnder(cur, i, vis));
     const drawing = pass === "under";
     const width = cs * FRUIT_RADIUS * 2;
     for (let i = 1; i < cur.length; i++) {
@@ -3075,75 +3056,78 @@ export class SnackyEngine {
   private drawTrain(pass: "under" | "over") {
     const { ctx, cs } = this;
     this.renderFlags = readRenderDebugFlags();
+    if (this.renderFlags.rawGeometry) {
+      this.drawTrainFallbackLogical(pass);
+      return;
+    }
+    const frame = this.ensureVisualFrame();
     const plan = this.planTrainDraw(pass, this.renderFlags);
-    let { cur, vis, under, links, L, drawDir } = plan;
+    const { cur, vis, under, links, L, drawDir } = plan;
     if (L < 1) return;
     this.headPos = vis[0]!;
     const crashing = this.phase === "crashing" || this.phase === "crashed";
     const drawing = pass === "under";
-    const slide = this.sliding && !this.renderFlags.rawGeometry ? this.slideTrainDraw() : null;
 
-    // The body is a ribbon that tapers from the neck to the tail. Each link is drawn on its own so the width
-    // can change along the train; round caps hide the joins. A link goes under a bridge if either end does.
     const n = L - 1;
-    // Constant width: the body is as wide as a fruit on the field, so the snake reads as a row of the same fruit.
     const width = (_i: number) => cs * FRUIT_RADIUS * 2;
-    const linkCell = (i: number): [number, number] => {
-      const resolved = this.resolveLinkCells(i, cur, plan.topo, slide);
-      if (resolved) return resolved;
-      return [cur[i - 1]!, cur[i]!];
-    };
     if (pass === "over" && this.sliding) {
-      this.logRenderDebug(slide, L, vis.length, links.length, under);
+      this.logRenderDebug(frame, L, vis.length, links.length, under);
     }
     this.lastDrawPlan = { pass, plan };
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
-    // outline
+
+    const strokeLinkLegs = (
+      stroke: (poly: { x: number; y: number }[], i: number, w: number, o?: number) => void,
+    ) => {
+      if (!frame) return;
+      for (const link of frame.links) {
+        if (!links.includes(link.i)) continue;
+        for (const leg of link.legs) {
+          if (leg.under !== drawing) continue;
+          const base = this.retractLinkPoly(leg.pts, link.partA, link.partB, width(link.i));
+          const poly = this.polylineForPass(base, pass);
+          stroke(poly, link.i, width(link.i));
+        }
+      }
+    };
+
     ctx.strokeStyle = "#2a1260";
-    for (const i of links) {
-      const [ca, cb] = linkCell(i);
-      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i) + cs * 0.08);
-    }
-    // body, a little darker toward the tail
-    for (const i of links) {
+    strokeLinkLegs((poly, i, w) => this.strokeRoutePolyline(ctx, poly, w + cs * 0.08));
+    strokeLinkLegs((poly, i, w) => {
       const shade = n > 1 ? (i - 1) / (n - 1) : 0;
       ctx.strokeStyle = `rgb(${Math.round(150 - 40 * shade)}, ${Math.round(88 - 30 * shade)}, ${Math.round(236 - 40 * shade)})`;
-      const [ca, cb] = linkCell(i);
-      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i));
-    }
-    // light stripe along the back, shifted up so the body looks round
+      this.strokeRoutePolyline(ctx, poly, w);
+    });
     ctx.strokeStyle = "rgba(255,255,255,0.28)";
-    for (const i of links) {
-      const o = -width(i) * 0.14;
-      const [ca, cb] = linkCell(i);
-      this.strokeTrackSegment(ctx, vis, ca, cb, i, width(i) * 0.3, o);
-    }
-    // scale pattern: a diamond on the back of every link
+    strokeLinkLegs((poly, i, w) => this.strokeRoutePolyline(ctx, poly, w * 0.3, -w * 0.14));
     ctx.fillStyle = "rgba(42,18,96,0.35)";
-    for (const i of links) {
-      const [ca, cb] = linkCell(i);
-      const { x: mx, y: my } = this.linkMidpoint(vis, ca, cb, i);
-      const r = width(i) * 0.26;
-      ctx.beginPath();
-      ctx.moveTo(mx, my - r);
-      ctx.lineTo(mx + r, my);
-      ctx.lineTo(mx, my + r);
-      ctx.lineTo(mx - r, my);
-      ctx.closePath();
-      ctx.fill();
+    if (frame) {
+      for (const link of frame.links) {
+        if (!links.includes(link.i)) continue;
+        for (const leg of link.legs) {
+          if (leg.under !== drawing) continue;
+          const poly = this.polylineForPass(leg.pts, pass);
+          const { x: mx, y: my } = this.polylineMidpoint(poly);
+          const r = width(link.i) * 0.26;
+          ctx.beginPath();
+          ctx.moveTo(mx, my - r);
+          ctx.lineTo(mx + r, my);
+          ctx.lineTo(mx, my + r);
+          ctx.lineTo(mx - r, my);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
     }
-    // the tail ends in a small point
-    if (n >= 1 && under[L - 1] === drawing) {
-      const [ca, cb] = linkCell(L - 1);
-      const pA = vis[L - 2]!;
-      const pB = vis[L - 1]!;
-      const pts =
-        this.cellStepDir(ca, cb) !== null
-          ? this.trackLinkEndpoints(pA, pB, ca, cb)
-          : [pA, pB];
-      const b = pts[pts.length - 1]!;
-      const a = pts.length >= 2 ? pts[pts.length - 2]! : vis[L - 2]!;
+
+    if (n >= 1 && under[L - 1] === drawing && frame) {
+      const tailLink = frame.links[L - 2];
+      const tailLeg = tailLink?.legs.filter((leg) => leg.under === drawing).at(-1);
+      const routeTail = tailLeg?.pts ?? [vis[L - 2]!, vis[L - 1]!];
+      const drawTail = this.polylineForPass(routeTail, pass);
+      const b = drawTail[drawTail.length - 1]!;
+      const a = drawTail.length >= 2 ? drawTail[drawTail.length - 2]! : vis[L - 2]!;
       const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
       const tailCell = cur[L - 1]!;
       const away = this.cellStepDir(cur[L - 2]!, tailCell);
@@ -3165,18 +3149,21 @@ export class SnackyEngine {
       ctx.stroke();
     }
 
-  // Each car is a fruit the snake has swallowed, riding on its back. Tail first, so cars nearer the head draw on top.
     for (let i = L - 1; i >= 1; i--) {
       if (under[i] !== drawing) continue;
-      const k = slide ? (slide.carByPart[i] ?? -1) : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1;
+      const k = frame ? (frame.carByPart[i] ?? -1) : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1;
       if (k < 0) continue;
       const pulse = this.carPulse[i - 1] ?? 0;
       const ps = pulse > 0 ? 1 + 0.28 * Math.sin((1 - pulse / 0.4) * Math.PI) : 1;
-      const fp = {
+      const fp = frame?.fruitPos[i - 1] ?? {
         x: (vis[i - 1]!.x + vis[i]!.x) / 2,
         y: (vis[i - 1]!.y + vis[i]!.y) / 2,
       };
-      this.fruitBall(fp.x, fp.y, cs * FRUIT_RADIUS * ps, k, true);
+      const arc =
+        pass === "over"
+          ? this.bridgeArcDy(cur[i]! ?? frame?.path[i] ?? -1, frame?.te[i] ?? 0.5)
+          : 0;
+      this.fruitBall(fp.x, fp.y + arc, cs * FRUIT_RADIUS * ps, k, true);
     }
 
     if (under[0] !== drawing) return;
