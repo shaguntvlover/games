@@ -974,6 +974,31 @@ export class SnackyEngine {
       te.push(0);
     }
 
+    // Correct corner crowding locally, without changing the body route or gameplay.
+    // Keep each fruit within its own link and keep head/tail clearances fixed.
+    if (!unload && fruitPos.length > 2 && headArc >= expectedBodyLen - 0.01) {
+      const offsets = fruitPos.map(() => 0);
+      const atDistance = (i: number) => sampleArc(pts, cum, headArc - (i + 0.5) * pitch - offsets[i]!);
+      const nearBridge = (p: { x: number; y: number }) => {
+        const c = this.cellAt(p.x, p.y);
+        return c < 0 || this.L.bridge[c] >= 0;
+      };
+      for (let pass = 0; pass < 6; pass++) {
+        for (let i = 0; i + 1 < offsets.length; i++) {
+          const a = atDistance(i), b = atDistance(i + 1);
+          if (nearBridge(a) || nearBridge(b)) continue;
+          const gap = Math.hypot(a.x - b.x, a.y - b.y);
+          const correction = clamp((pitch * 0.94 - gap) * 0.22, -pitch * 0.025, pitch * 0.045);
+          if (i > 0) offsets[i] = clamp(offsets[i]! - correction, -pitch * 0.16, pitch * 0.16);
+          if (i + 1 < offsets.length - 1) offsets[i + 1] = clamp(offsets[i + 1]! + correction, -pitch * 0.16, pitch * 0.16);
+        }
+      }
+      for (let i = 1; i + 1 < fruitPos.length; i++) {
+        const p = atDistance(i);
+        if (!nearBridge(p) && !nearBridge(fruitPos[i]!)) fruitPos[i] = p;
+      }
+    }
+
     const links: VisualTrainFrame["links"] = [];
     let measuredBodyLen = 0;
     let maxArcLinkDev = 0;
