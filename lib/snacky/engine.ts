@@ -3603,14 +3603,14 @@ export class SnackyEngine {
       this.drawCrate(c.cell, c.k, c.count, 1 + u * 0.25 - u * u * 0.9, 1 - u);
     }
 
-    const clipPath = this.trainClipPath();
     this.renderFlags = readRenderDebugFlags();
-    const noDe = this.renderFlags.noDeadEndClip;
     const noBridge = this.renderFlags.noBridgeClip;
 
+    // Never mask the entire train to trim a head/tail cap. A dead-end
+    // rectangle can overlap other valid road cells and erase internal links.
+    // The continuous body renderer already handles exposed endpoint caps.
     const drawUnder = () => {
       this.ctx.save();
-      if (!noDe) this.clipTrainAtDeadEnds(clipPath);
       this.drawTrain("under");
       this.ctx.restore();
     };
@@ -3619,7 +3619,6 @@ export class SnackyEngine {
     else this.clipUnderBridges(drawUnder);
     this.drawBridgeDecks();
     this.ctx.save();
-    if (!noDe) this.clipTrainAtDeadEnds(clipPath);
     this.drawTrain("over");
     this.ctx.restore();
     this.recordRenderDiagnostics();
