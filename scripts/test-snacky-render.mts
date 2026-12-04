@@ -164,6 +164,27 @@ async function main() {
         (engine as unknown as { travelRoute: { x: number; y: number }[] }).travelRoute = [];
         (engine as unknown as { acc: number }).acc = moveDur * frac;
         const u = frac * n;
+        engine.prepareSlideVisualForTest();
+        // Route length must equal the starting body plus the actual head
+        // distance, never the replayed history of already-applied steps.
+        const internals = engine as unknown as {
+          cs: number;
+          headSlideT: () => number;
+          path: (st: typeof s) => number[];
+          buildRoutePolyline: () => { headArc: number };
+          slideApplied: number;
+        };
+        const travelled = internals.headSlideT() * n;
+        const expectedRoute = (internals.path(slideBegin).length - 1 + travelled) * internals.cs;
+        const actualRoute = internals.buildRoutePolyline().headArc;
+        if (Math.abs(actualRoute - expectedRoute) > 0.01) {
+          realFailures++;
+          console.log("FAIL", `L${li} dir${d}@${frac} route replay: expected=${expectedRoute} actual=${actualRoute}`);
+        }
+        if (internals.slideApplied !== Math.min(n, Math.floor(travelled))) {
+          realFailures++;
+          console.log("FAIL", `L${li} dir${d}@${frac} step applied before arrival`);
+        }
         samples++;
         const over = engine.planTrainDrawForTest("over");
         const under = engine.planTrainDrawForTest("under");
