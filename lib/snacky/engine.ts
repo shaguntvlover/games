@@ -234,7 +234,8 @@ export class SnackyEngine {
   private muted = false;
   private coins = 0;
   private settleT = 0;
-  private unloadVisual: { pts: { x: number; y: number }[]; oldCars: number[]; elapsed: number } | null = null;
+  private unloadVisual: { pts: { x: number; y: number }[]; oldCars: number[]; elapsed: number; crateCell: number } | null = null;
+  private quickUnload: { x: number; y: number; tx: number; ty: number; color: number; elapsed: number }[] = [];
   private impactSquash = 0;
   private carPulse: number[] = [];
   /** Fruit index -> pop-in timer (negative = waiting to appear). */
@@ -369,6 +370,7 @@ export class SnackyEngine {
     this.slideSteps = trace.steps.map((r) => ({ ...r, state: copyState(r.state) }));
     this.slideDirs = trace.dirs;
     this.slideCells = [this.s.head, ...trace.steps.map((r) => r.state.head)];
+    this.finishUnloadOnDeparture();
     this.unloadVisual = null;
     this.slideEndsStop = trace.stopped;
     this.dir = trace.dirs[0] ?? d;
@@ -388,6 +390,22 @@ export class SnackyEngine {
     this.visualFrame = null;
     this.visualFrameKey = "";
     this.travelRoute = this.pathCellsToRouteTailHead(this.path(this.s));
+  }
+
+  private finishUnloadOnDeparture() {
+    const unload = this.unloadVisual;
+    if (!unload) return;
+    const frame = this.buildVisualTrainFrame();
+    if (!frame) return;
+    const target = this.center(unload.crateCell);
+    let survivor = 0;
+    for (let i = 1; i < frame.carByPart.length; i++) {
+      const color = frame.carByPart[i]!;
+      if (color < 0) continue;
+      if (color === this.s.cars[survivor]) { survivor++; continue; }
+      const p = frame.fruitPos[i - 1];
+      if (p) this.quickUnload.push({ x: p.x, y: p.y, tx: target.x, ty: target.y, color, elapsed: 0 });
+    }
   }
 
   private clearSlideTrace() {
@@ -502,6 +520,7 @@ export class SnackyEngine {
     this.notifyMagnet();
     this.clearUndo(); // also tells the UI, so the button greys out instead of staying lit with nothing to undo
     this.particles = [];
+    this.quickUnload = [];
     this.leaving = [];
     this.appear = this.L.stationCell.map(() => 9);
     this.t = 0;
@@ -1498,7 +1517,7 @@ export class SnackyEngine {
     const beforeLast = this.slideSteps.length > 1
       ? this.slideSteps[this.slideSteps.length - 2]!.state : this.slideStart;
     const unload = last.delivered > 0 && beforeLast.cars.length > this.s.cars.length
-      ? { pts: this.buildRoutePolyline().pts, oldCars: [...beforeLast.cars], elapsed: 0 }
+      ? { pts: this.buildRoutePolyline().pts, oldCars: [...beforeLast.cars], elapsed: 0, crateCell: last.crateCell }
       : null;
     const onJunctionDot = this.L.dot[this.s.head] === 1;
     const pause = this.slideEndsStop && (onJunctionDot || last.delivered > 0);
@@ -1829,6 +1848,8 @@ export class SnackyEngine {
   // ---------- update ----------
   private update(dt: number) {
     this.t += dt;
+    for (const f of this.quickUnload) f.elapsed += dt;
+    this.quickUnload = this.quickUnload.filter(f => f.elapsed < 0.24);
     if (this.unloadVisual) {
       this.unloadVisual.elapsed += dt;
       if (this.unloadVisual.elapsed >= 0.12 * Math.max(1, this.unloadVisual.oldCars.length - this.s.cars.length)) this.unloadVisual = null;
@@ -3664,6 +3685,14 @@ export class SnackyEngine {
     this.ctx.restore();
     this.recordRenderDiagnostics();
     this.drawMagnet();
+    for (const f of this.quickUnload) {
+      const u = clamp(f.elapsed / 0.24, 0, 1);
+      const e = this.easeOut(u);
+      ctx.save();
+      ctx.globalAlpha = 1 - u * u;
+      this.fruitBall(f.x + (f.tx - f.x) * e, f.y + (f.ty - f.y) * e - Math.sin(Math.PI * u) * cs * 0.35, cs * FRUIT_RADIUS * (1 - 0.65 * u), f.color, false);
+      ctx.restore();
+    }
 
     for (const p of this.particles) {
       const a = 1 - p.life / p.max;
