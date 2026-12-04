@@ -1051,29 +1051,121 @@ export class SnackyEngine {
     });
   }
 
-  private retractLinkPoly(
-    pts: { x: number; y: number }[],
-    cellA: number,
-    cellB: number,
+  /**
+   * One canvas stroke per contiguous same-pass run. Internal body joints are never retracted.
+   * Dead-end caps are pulled in only at the real head or tail, and only when that cell
+   * has no road neighbor outward. `partA` / `partB` are part indexes; road cells come from `cur`.
+   */
+  private bodyStrokeRuns(
+    frame: VisualTrainFrame,
+    cur: number[],
+    activeLinks: number[],
+    drawing: boolean,
     lineWidth: number,
-    retractEnds: { a: boolean; b: boolean },
-  ): { x: number; y: number }[] {
-    const out = pts.map((p) => ({ ...p }));
-    if (out.length < 2) return out;
+  ): { pts: { x: number; y: number }[]; tail: boolean }[] {
+    type Run = {
+      pts: { x: number; y: number }[];
+      retractStart: boolean;
+      startOut: number;
+      startIn: number;
+      retractEnd: boolean;
+      endOut: number;
+      endIn: number;
+      tail: boolean;
+    };
+    const runs: { pts: { x: number; y: number }[]; tail: boolean }[] = [];
+    const L = frame.logicalLen;
+    let run: Run | null = null;
+
+    const open = (seg: { x: number; y: number }[], headSide: boolean, tailSide: boolean, cellA: number, cellB: number): Run => ({
+      pts: seg.map((p) => ({ ...p })),
+      retractStart: headSide,
+      startOut: cellA,
+      startIn: cellB,
+      retractEnd: tailSide,
+      endOut: cellB,
+      endIn: cellA,
+      tail: tailSide,
+    });
+
+    for (const link of frame.links) {
+      if (!activeLinks.includes(link.i)) {
+        this.commitBodyRun(run, runs, lineWidth);
+        run = null;
+        continue;
+      }
+      const cellA = cur[link.partA] ?? frame.path[link.partA] ?? -1;
+      const cellB = cur[link.partB] ?? frame.path[link.partB] ?? -1;
+      const ordered = link.legs.map((leg, idx) => ({ leg, idx })).reverse();
+      for (const { leg, idx } of ordered) {
+        if (leg.under !== drawing) {
+          this.commitBodyRun(run, runs, lineWidth);
+          run = null;
+          continue;
+        }
+        const seg = [...leg.pts].reverse();
+        if (seg.length < 2) continue;
+        const headSide = link.partA === 0 && idx === link.legs.length - 1;
+        const tailSide = link.partB === L - 1 && idx === 0;
+        if (!run) {
+          run = open(seg, headSide, tailSide, cellA, cellB);
+          continue;
+        }
+        const end = run.pts[run.pts.length - 1]!;
+        const start = seg[0]!;
+        if (Math.hypot(end.x - start.x, end.y - start.y) > 2) {
+          this.commitBodyRun(run, runs, lineWidth);
+          run = open(seg, headSide, tailSide, cellA, cellB);
+          continue;
+        }
+        const skip = Math.hypot(end.x - start.x, end.y - start.y) < 0.45 ? 1 : 0;
+        for (let k = skip; k < seg.length; k++) run.pts.push({ ...seg[k]! });
+        if (tailSide) {
+          run.retractEnd = true;
+          run.endOut = cellB;
+          run.endIn = cellA;
+          run.tail = true;
+        }
+      }
+    }
+    this.commitBodyRun(run, runs, lineWidth);
+    return runs;
+  }
+
+  private commitBodyRun(
+    run: {
+      pts: { x: number; y: number }[];
+      retractStart: boolean;
+      startOut: number;
+      startIn: number;
+      retractEnd: boolean;
+      endOut: number;
+      endIn: number;
+      tail: boolean;
+    } | null,
+    runs: { pts: { x: number; y: number }[]; tail: boolean }[],
+    lineWidth: number,
+  ) {
+    if (!run || run.pts.length < 2) return;
+    if (run.retractStart) this.retractExposedEndpoint(run.pts, "start", run.startOut, run.startIn, lineWidth);
+    if (run.retractEnd) this.retractExposedEndpoint(run.pts, "end", run.endOut, run.endIn, lineWidth);
+    runs.push({ pts: run.pts, tail: run.tail });
+  }
+
+  /** Pull only an exposed stroke tip back so its round cap stays off the grass. */
+  private retractExposedEndpoint(
+    pts: { x: number; y: number }[],
+    end: "start" | "end",
+    outwardCell: number,
+    inwardCell: number,
+    lineWidth: number,
+  ) {
+    if (pts.length < 2 || outwardCell < 0 || inwardCell < 0) return;
+    const into = this.cellStepDir(inwardCell, outwardCell);
+    if (into === null || this.hasFloorNeighbor(outwardCell, into)) return;
     const cap = lineWidth * 0.5;
-    if (retractEnds.a) {
-      const intoA = this.cellStepDir(cellB, cellA);
-      if (intoA !== null && cellA >= 0 && !this.hasFloorNeighbor(cellA, intoA)) {
-        this.retractStrokeCap(out, 0, 1, cap);
-      }
-    }
-    if (retractEnds.b) {
-      const intoB = this.cellStepDir(cellA, cellB);
-      if (intoB !== null && cellB >= 0 && !this.hasFloorNeighbor(cellB, intoB)) {
-        this.retractStrokeCap(out, out.length - 1, out.length - 2, cap);
-      }
-    }
-    return out;
+    if (end === "start") this.retractStrokeCap(pts, 0, 1, cap);
+    else this.retractStrokeCap(pts, pts.length - 1, pts.length - 2, cap);
   }
 
   private polylineMidpoint(pts: { x: number; y: number }[]) {
@@ -3162,8 +3254,7 @@ export class SnackyEngine {
     const crashing = this.phase === "crashing" || this.phase === "crashed";
     const drawing = pass === "under";
 
-    const n = L - 1;
-    const width = (_i: number) => cs * FRUIT_RADIUS * 2;
+    const bodyWidth = cs * FRUIT_RADIUS * 2;
     if (pass === "over" && this.sliding) {
       this.logRenderDebug(frame, L, vis.length, links.length, under);
     }
@@ -3171,35 +3262,19 @@ export class SnackyEngine {
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
 
-    const strokeLinkLegs = (
-      stroke: (poly: { x: number; y: number }[], i: number, w: number, o?: number) => void,
-    ) => {
-      if (!frame) return;
-      for (const link of frame.links) {
-        if (!links.includes(link.i)) continue;
-        for (const leg of link.legs) {
-          if (leg.under !== drawing) continue;
-          const cellA = cur[link.partA] ?? frame.path[link.partA] ?? -1;
-          const cellB = cur[link.partB] ?? frame.path[link.partB] ?? -1;
-          const base = this.retractLinkPoly(leg.pts, cellA, cellB, width(link.i), {
-            a: link.partA === 0,
-            b: link.partB === L - 1,
-          });
-          const poly = this.polylineForPass(base, pass);
-          stroke(poly, link.i, width(link.i));
-        }
+    const runs = frame ? this.bodyStrokeRuns(frame, cur, links, drawing, bodyWidth) : [];
+    const strokeRuns = (lineWidth: number, offsetY = 0) => {
+      for (const run of runs) {
+        this.strokeRoutePolyline(ctx, this.polylineForPass(run.pts, pass), lineWidth, offsetY);
       }
     };
 
     ctx.strokeStyle = "#2a1260";
-    strokeLinkLegs((poly, i, w) => this.strokeRoutePolyline(ctx, poly, w + cs * 0.08));
-    strokeLinkLegs((poly, i, w) => {
-      const shade = n > 1 ? (i - 1) / (n - 1) : 0;
-      ctx.strokeStyle = `rgb(${Math.round(150 - 40 * shade)}, ${Math.round(88 - 30 * shade)}, ${Math.round(236 - 40 * shade)})`;
-      this.strokeRoutePolyline(ctx, poly, w);
-    });
+    strokeRuns(bodyWidth + cs * 0.08);
+    ctx.strokeStyle = "rgb(150, 88, 236)";
+    strokeRuns(bodyWidth);
     ctx.strokeStyle = "rgba(255,255,255,0.28)";
-    strokeLinkLegs((poly, i, w) => this.strokeRoutePolyline(ctx, poly, w * 0.3, -w * 0.14));
+    strokeRuns(bodyWidth * 0.3, -bodyWidth * 0.14);
     ctx.fillStyle = "rgba(42,18,96,0.35)";
     if (frame) {
       for (const link of frame.links) {
@@ -3208,7 +3283,7 @@ export class SnackyEngine {
           if (leg.under !== drawing) continue;
           const poly = this.polylineForPass(leg.pts, pass);
           const { x: mx, y: my } = this.polylineMidpoint(poly);
-          const r = width(link.i) * 0.26;
+          const r = bodyWidth * 0.26;
           ctx.beginPath();
           ctx.moveTo(mx, my - r);
           ctx.lineTo(mx + r, my);
@@ -3220,10 +3295,11 @@ export class SnackyEngine {
       }
     }
 
-    if (n >= 1 && under[L - 1] === drawing && frame) {
+    if (L > 1 && under[L - 1] === drawing && frame) {
       const tailLink = frame.links[L - 2];
       const tailLeg = tailLink?.legs.filter((leg) => leg.under === drawing).at(-1);
-      const routeTail = tailLeg?.pts ?? [vis[L - 2]!, vis[L - 1]!];
+      const tailRun = runs.find((run) => run.tail);
+      const routeTail = tailRun?.pts ?? tailLeg?.pts ?? [vis[L - 2]!, vis[L - 1]!];
       const drawTail = this.polylineForPass(routeTail, pass);
       const b = drawTail[drawTail.length - 1]!;
       const a = drawTail.length >= 2 ? drawTail[drawTail.length - 2]! : vis[L - 2]!;
