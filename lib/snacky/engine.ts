@@ -1053,20 +1053,25 @@ export class SnackyEngine {
 
   private retractLinkPoly(
     pts: { x: number; y: number }[],
-    partA: number,
-    partB: number,
+    cellA: number,
+    cellB: number,
     lineWidth: number,
+    retractEnds: { a: boolean; b: boolean },
   ): { x: number; y: number }[] {
     const out = pts.map((p) => ({ ...p }));
     if (out.length < 2) return out;
     const cap = lineWidth * 0.5;
-    const intoA = this.cellStepDir(partB, partA);
-    if (intoA !== null && partA >= 0 && !this.hasFloorNeighbor(partA, intoA)) {
-      this.retractStrokeCap(out, 0, 1, cap);
+    if (retractEnds.a) {
+      const intoA = this.cellStepDir(cellB, cellA);
+      if (intoA !== null && cellA >= 0 && !this.hasFloorNeighbor(cellA, intoA)) {
+        this.retractStrokeCap(out, 0, 1, cap);
+      }
     }
-    const intoB = this.cellStepDir(partA, partB);
-    if (intoB !== null && partB >= 0 && !this.hasFloorNeighbor(partB, intoB)) {
-      this.retractStrokeCap(out, out.length - 1, out.length - 2, cap);
+    if (retractEnds.b) {
+      const intoB = this.cellStepDir(cellA, cellB);
+      if (intoB !== null && cellB >= 0 && !this.hasFloorNeighbor(cellB, intoB)) {
+        this.retractStrokeCap(out, out.length - 1, out.length - 2, cap);
+      }
     }
     return out;
   }
@@ -3174,7 +3179,12 @@ export class SnackyEngine {
         if (!links.includes(link.i)) continue;
         for (const leg of link.legs) {
           if (leg.under !== drawing) continue;
-          const base = this.retractLinkPoly(leg.pts, link.partA, link.partB, width(link.i));
+          const cellA = cur[link.partA] ?? frame.path[link.partA] ?? -1;
+          const cellB = cur[link.partB] ?? frame.path[link.partB] ?? -1;
+          const base = this.retractLinkPoly(leg.pts, cellA, cellB, width(link.i), {
+            a: link.partA === 0,
+            b: link.partB === L - 1,
+          });
           const poly = this.polylineForPass(base, pass);
           stroke(poly, link.i, width(link.i));
         }
