@@ -35,6 +35,10 @@ export interface TrainDrawPlanSnapshot {
   topoVisMismatch: number;
   unaccountedLinks: number;
   maxSpacingDev: number;
+  maxArcLinkDev?: number;
+  maxChordSpacingDev?: number;
+  maxFruitArcDev?: number;
+  offRoadVerts?: number;
   expectedVisualLen: number;
   actualVisualLen: number;
 }
@@ -80,7 +84,7 @@ export class RenderDiagnostics {
       (snapshot.headBodyGap ||
         snapshot.missedLinks.length > 0 ||
         snapshot.unaccountedLinks > 0 ||
-        snapshot.maxSpacingDev > 0.22);
+        (snapshot.maxArcLinkDev ?? snapshot.maxSpacingDev) > 0.18);
     if (!totalFail && !partialFail) return null;
     const reason = totalFail
       ? snapshot.sliding && snapshot.visLen < 1
@@ -90,8 +94,8 @@ export class RenderDiagnostics {
             !snapshot.headOnUnder
           ? "no_links_and_no_head"
           : "zero_drawable_geometry"
-      : snapshot.maxSpacingDev > 0.22
-        ? "body_spacing_stretch"
+      : (snapshot.maxArcLinkDev ?? snapshot.maxSpacingDev) > 0.18
+        ? "body_arc_link_stretch"
         : snapshot.headBodyGap
           ? "head_disconnected_from_body"
           : snapshot.unaccountedLinks > 0

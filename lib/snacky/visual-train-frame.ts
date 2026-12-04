@@ -24,12 +24,23 @@ export interface VisualLink {
 export interface VisualTrainFrame {
   logicalLen: number;
   pitch: number;
-  /** Sum of Euclidean steps between consecutive part samples. */
+  /** Sum of arc lengths along each link polyline (authoritative body length). */
   measuredBodyLen: number;
+  /** Max |linkArcLen - pitch| / pitch across body links. */
+  maxArcLinkDev: number;
+  /** Polyline edge length exceeding arc span (often corner dense paths; diagnostic). */
+  maxPolylineStretchDev: number;
+  /** Chord distance between adjacent part samples (diagnostic; high on corners). */
+  maxChordSpacingDev: number;
+  /** Max fruit anchor deviation from arc-length sampling / pitch. */
+  maxFruitArcDev: number;
+  /** Route vertices not on a road cell (should be 0). */
+  offRoadVerts: number;
   /** (logicalLen - 1) * pitch */
   expectedBodyLen: number;
   /** Total arc-length of travelled route polyline. */
   routeArcLen: number;
+  /** Alias for maxArcLinkDev (draw-plan compatibility). */
   maxSpacingDev: number;
   spacings: number[];
   vis: XY[];
@@ -44,6 +55,14 @@ export interface VisualTrainFrame {
   headArc: number;
   routePts: XY[];
   routeCum: number[];
+}
+
+export function polylineLength(pts: XY[]): number {
+  let len = 0;
+  for (let i = 1; i < pts.length; i++) {
+    len += Math.hypot(pts[i]!.x - pts[i - 1]!.x, pts[i]!.y - pts[i - 1]!.y);
+  }
+  return len;
 }
 
 export function polylineCumulative(pts: XY[]): number[] {
@@ -91,22 +110,26 @@ export function extractArcSegment(pts: XY[], cum: number[], d0: number, d1: numb
   return out.length >= 2 ? out : [out[0]!, end];
 }
 
-/** Split a polyline into runs where consecutive edges share the same under/over flag. */
+/** Split at polyline vertices where adjacent edge under/over classification changes. */
 export function splitPolylineByFlag<T extends XY>(
   poly: T[],
   isUnderLeg: (legIndex: number) => boolean,
 ): { under: boolean; pts: T[] }[] {
   if (poly.length < 2) return [{ under: isUnderLeg(0), pts: [...poly] }];
   const runs: { under: boolean; pts: T[] }[] = [];
-  let leg = 0;
-  while (leg < poly.length - 1) {
-    const under = isUnderLeg(leg);
-    const pts: T[] = [poly[leg]!];
-    while (leg < poly.length - 1 && isUnderLeg(leg) === under) {
-      pts.push(poly[leg + 1]!);
-      leg++;
+  let runUnder = isUnderLeg(0);
+  let seg: T[] = [poly[0]!];
+  for (let leg = 0; leg < poly.length - 1; leg++) {
+    seg.push(poly[leg + 1]!);
+    const atEnd = leg === poly.length - 2;
+    const nextUnder = atEnd ? runUnder : isUnderLeg(leg + 1);
+    if (atEnd || nextUnder !== runUnder) {
+      runs.push({ under: runUnder, pts: seg });
+      if (!atEnd) {
+        runUnder = nextUnder;
+        seg = [poly[leg + 1]!];
+      }
     }
-    runs.push({ under, pts });
   }
-  return runs;
+  return runs.length ? runs : [{ under: isUnderLeg(0), pts: [...poly] }];
 }

@@ -14,9 +14,9 @@ export default defineConfig({
     viewport: { width: 430, height: 860 },
   },
   webServer: {
-    command: "npm run dev",
-    url: "http://127.0.0.1:3000/snacky",
+    command: "npm run build && npm run start -- -p 3000",
+    url: "http://127.0.0.1:3000/snacky/play?level=2",
     reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
+    timeout: 180_000,
   },
 });
