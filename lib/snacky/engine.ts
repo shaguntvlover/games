@@ -234,6 +234,7 @@ export class SnackyEngine {
   private muted = false;
   private coins = 0;
   private settleT = 0;
+  private unloadVisual: { pts: { x: number; y: number }[]; oldCars: number[]; elapsed: number } | null = null;
   private impactSquash = 0;
   private carPulse: number[] = [];
   /** Fruit index -> pop-in timer (negative = waiting to appear). */
@@ -368,6 +369,7 @@ export class SnackyEngine {
     this.slideSteps = trace.steps.map((r) => ({ ...r, state: copyState(r.state) }));
     this.slideDirs = trace.dirs;
     this.slideCells = [this.s.head, ...trace.steps.map((r) => r.state.head)];
+    this.unloadVisual = null;
     this.slideEndsStop = trace.stopped;
     this.dir = trace.dirs[0] ?? d;
     this.sliding = true;
@@ -389,6 +391,7 @@ export class SnackyEngine {
   }
 
   private clearSlideTrace() {
+    this.unloadVisual = null;
     this.slideStart = null;
     this.slideSteps = [];
     this.slideDirs = [];
@@ -892,14 +895,22 @@ export class SnackyEngine {
 
   private buildVisualTrainFrame(): VisualTrainFrame | null {
     const logical = this.path(this.s);
-    const N = logical.length;
+    const unload = !this.sliding ? this.unloadVisual : null;
+    const remaining = unload ? 1 - this.easeOut(clamp(unload.elapsed / 0.25, 0, 1)) : 0;
+    const extra = unload ? Math.max(0, unload.oldCars.length - this.s.cars.length) * remaining : 0;
+    const N = logical.length + Math.ceil(extra);
     if (N < 1) return null;
 
-    const { pts, cum, headArc } = this.buildRoutePolyline();
+    const route = unload ? { pts: unload.pts, cum: polylineCumulative(unload.pts) } : null;
+    const { pts, cum, headArc } = route
+      ? { ...route, headArc: route.cum[route.cum.length - 1]! }
+      : this.buildRoutePolyline();
     if (!pts.length) return null;
 
     const pitch = this.cs;
-    const expectedBodyLen = Math.max(0, (N - 1) * pitch);
+    const expectedBodyLen = Math.max(0, (logical.length - 1 + extra) * pitch);
+    const partDistance = (i: number) => Math.min(i * pitch, expectedBodyLen);
+    let oldCarIndex = 0;
     let offRoadVerts = 0;
     for (const p of pts) {
       const c = this.cellAt(p.x, p.y);
@@ -914,7 +925,7 @@ export class SnackyEngine {
     const spacings: number[] = [];
 
     for (let i = 0; i < N; i++) {
-      const p = sampleArc(pts, cum, headArc - i * pitch);
+      const p = sampleArc(pts, cum, headArc - partDistance(i));
       vis.push(p);
       const at = this.cellAt(p.x, p.y);
       path.push(at >= 0 ? at : logical[Math.min(i, N - 1)]!);
@@ -922,7 +933,15 @@ export class SnackyEngine {
       if (i > 0) {
         const d = Math.hypot(p.x - vis[i - 1]!.x, p.y - vis[i - 1]!.y);
         spacings.push(d);
-        fruitPos.push(sampleArc(pts, cum, headArc - (i - 0.5) * pitch));
+        let fruitDistance = (i - 0.5) * pitch;
+        if (unload && i <= this.s.cars.length) {
+          const found = unload.oldCars.indexOf(this.s.cars[i - 1]!, oldCarIndex);
+          if (found >= 0) {
+            oldCarIndex = found + 1;
+            fruitDistance += (found - (i - 1)) * pitch * remaining;
+          }
+        }
+        fruitPos.push(sampleArc(pts, cum, headArc - Math.min(fruitDistance, expectedBodyLen)));
       }
       te.push(0);
     }
@@ -932,8 +951,8 @@ export class SnackyEngine {
     let maxArcLinkDev = 0;
     let maxPolylineStretchDev = 0;
     for (let i = 1; i < N; i++) {
-      const d0 = headArc - i * pitch;
-      const d1 = headArc - (i - 1) * pitch;
+      const d0 = headArc - partDistance(i);
+      const d1 = headArc - partDistance(i - 1);
       const poly = extractArcSegment(pts, cum, d0, d1);
       const legs = splitPolylineByFlag(poly, (leg) => this.legPassesUnder(poly[leg]!, poly[leg + 1]!));
       const under = legs.some((l) => l.under);
@@ -1466,11 +1485,17 @@ export class SnackyEngine {
       this.prevPath = this.path(this.s);
     }
     const last = this.slideSteps[this.slideSteps.length - 1]!;
+    const beforeLast = this.slideSteps.length > 1
+      ? this.slideSteps[this.slideSteps.length - 2]!.state : this.slideStart;
+    const unload = last.delivered > 0 && beforeLast.cars.length > this.s.cars.length
+      ? { pts: this.buildRoutePolyline().pts, oldCars: [...beforeLast.cars], elapsed: 0 }
+      : null;
     const onJunctionDot = this.L.dot[this.s.head] === 1;
     const pause = this.slideEndsStop && (onJunctionDot || last.delivered > 0);
     const lastDir = this.slideDirs[this.slideDirs.length - 1];
     if (lastDir !== undefined) this.dir = lastDir;
     this.clearSlideTrace();
+    this.unloadVisual = unload;
     this.sliding = false;
     this.acc = 0;
     this.prevPath = this.path(this.s);
@@ -1794,6 +1819,10 @@ export class SnackyEngine {
   // ---------- update ----------
   private update(dt: number) {
     this.t += dt;
+    if (this.unloadVisual) {
+      this.unloadVisual.elapsed += dt;
+      if (this.unloadVisual.elapsed >= 0.25) this.unloadVisual = null;
+    }
     this.shake = Math.max(0, this.shake - dt * 1.5);
     this.banner = Math.max(0, this.banner - dt);
     this.impactSquash = Math.max(0, this.impactSquash - dt);
