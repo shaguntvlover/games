@@ -124,7 +124,8 @@ export const MAGNET_RADIUS = 3.5;
 const STOP_SLOW = 1.4;
 const SEG_LAG = 0.11;
 /** Apply discrete slide step (pickup, mask) once animation passes this fraction of the segment. */
-const SLIDE_STEP_APPLY = 0.5;
+// Apply gameplay growth at the animated cell arrival.
+const SLIDE_STEP_APPLY = 1;
 const SETTLE_DURATION = 0.22;
 const IMPACT_SQUASH = 0.11;
 /** A regeneration adds at least this many fruit, and a level starts with at least this many on the field. */
@@ -233,6 +234,8 @@ export class SnackyEngine {
   private muted = false;
   private coins = 0;
   private settleT = 0;
+  private unloadVisual: { pts: { x: number; y: number }[]; oldCars: number[]; elapsed: number; crateCell: number } | null = null;
+  private quickUnload: { x: number; y: number; tx: number; ty: number; color: number; elapsed: number }[] = [];
   private impactSquash = 0;
   private carPulse: number[] = [];
   /** Fruit index -> pop-in timer (negative = waiting to appear). */
@@ -367,6 +370,8 @@ export class SnackyEngine {
     this.slideSteps = trace.steps.map((r) => ({ ...r, state: copyState(r.state) }));
     this.slideDirs = trace.dirs;
     this.slideCells = [this.s.head, ...trace.steps.map((r) => r.state.head)];
+    this.finishUnloadOnDeparture();
+    this.unloadVisual = null;
     this.slideEndsStop = trace.stopped;
     this.dir = trace.dirs[0] ?? d;
     this.sliding = true;
@@ -387,7 +392,24 @@ export class SnackyEngine {
     this.travelRoute = this.pathCellsToRouteTailHead(this.path(this.s));
   }
 
+  private finishUnloadOnDeparture() {
+    const unload = this.unloadVisual;
+    if (!unload) return;
+    const frame = this.buildVisualTrainFrame();
+    if (!frame) return;
+    const target = this.center(unload.crateCell);
+    let survivor = 0;
+    for (let i = 1; i < frame.carByPart.length; i++) {
+      const color = frame.carByPart[i]!;
+      if (color < 0) continue;
+      if (color === this.s.cars[survivor]) { survivor++; continue; }
+      const p = frame.fruitPos[i - 1];
+      if (p) this.quickUnload.push({ x: p.x, y: p.y, tx: target.x, ty: target.y, color, elapsed: 0 });
+    }
+  }
+
   private clearSlideTrace() {
+    this.unloadVisual = null;
     this.slideStart = null;
     this.slideSteps = [];
     this.slideDirs = [];
@@ -498,6 +520,7 @@ export class SnackyEngine {
     this.notifyMagnet();
     this.clearUndo(); // also tells the UI, so the button greys out instead of staying lit with nothing to undo
     this.particles = [];
+    this.quickUnload = [];
     this.leaving = [];
     this.appear = this.L.stationCell.map(() => 9);
     this.t = 0;
@@ -818,49 +841,30 @@ export class SnackyEngine {
   private buildRoutePolyline(): {
     pts: { x: number; y: number }[];
     cum: number[];
-    /** Arc length to the animated head (may be before a forward track extension). */
+    /** Arc length to the animated head. */
     headArc: number;
   } {
     const pts: { x: number; y: number }[] = [];
     if (this.sliding && this.slideStart && this.slideSteps.length && this.slideCells.length) {
-      const cur = this.path(this.s);
+      // Build from the frozen starting body and chronological head trace.
+      const start = this.path(this.slideStart);
+      for (let i = start.length - 1; i >= 0; i--) {
+        this.pushRouteCell(pts, start[i]!);
+      }
       const n = this.slideSteps.length;
-      const f = this.headSlideT();
-      const u = Math.min(f * n, Math.max(0, n - 1e-9));
-      const seg = Math.min(Math.floor(u), Math.max(0, this.slideCells.length - 2));
-      const lt = u - seg;
-      const t = this.moveEase ? this.easeOut(lt) : this.easeInOut(lt);
+      const u = Math.min(n, Math.max(0, this.headSlideT() * n));
+      const seg = Math.min(Math.floor(u), n - 1);
+      for (let i = 1; i <= seg; i++) {
+        this.pushRouteCell(pts, this.slideCells[i]!);
+      }
       const cellA = this.slideCells[seg]!;
       const cellB = this.slideCells[seg + 1] ?? cellA;
-      if (this.travelRoute.length >= 1) {
-        for (const p of this.travelRoute) this.pushRoutePoint(pts, p);
-        if (pts.length) pts.pop();
-      } else {
-        const start = this.path(this.slideStart);
-        for (let i = cur.length - 1; i >= start.length; i--) {
-          this.pushRouteCell(pts, cur[i]!);
-        }
-        for (let i = start.length - 1; i >= 1; i--) {
-          this.pushRouteCell(pts, start[i]!);
-        }
-      }
-      for (let s = 0; s <= seg; s++) {
-        this.pushRouteCell(pts, this.slideCells[s]!);
-      }
-      this.pushRoutePoint(pts, this.lerpTrack(cellA, cellB, t));
-      const cumHead = polylineCumulative(pts);
-      const headArc = cumHead[cumHead.length - 1]!;
-      const needLen = Math.max(0, (cur.length - 1) * this.cs);
-      if (headArc + 1e-3 < needLen && cellB !== cellA) {
-        this.pushRouteCell(pts, cellB);
-      }
-      let k = seg + 2;
-      while (headArc + 1e-3 < needLen && k < this.slideCells.length) {
-        this.pushRouteCell(pts, this.slideCells[k]!);
-        k++;
-      }
+      // Global easing is already applied by headSlideT.
+      const head = this.lerpTrack(cellA, cellB, u - seg);
+      const tip = pts[pts.length - 1]!;
+      if (head.x !== tip.x || head.y !== tip.y) pts.push(head);
       const cum = polylineCumulative(pts);
-      return { pts, cum, headArc };
+      return { pts, cum, headArc: cum[cum.length - 1]! };
     } else {
       const logical = this.path(this.s);
       const headT = this.headSlideT();
@@ -910,14 +914,38 @@ export class SnackyEngine {
 
   private buildVisualTrainFrame(): VisualTrainFrame | null {
     const logical = this.path(this.s);
-    const N = logical.length;
+    const unload = !this.sliding ? this.unloadVisual : null;
+    const removedCount = unload ? Math.max(0, unload.oldCars.length - this.s.cars.length) : 0;
+    const progress = unload ? Math.min(removedCount, unload.elapsed / 0.12) : 0;
+    const completed = Math.floor(progress);
+    const contraction = this.easeOut(progress - completed);
+    const extra = Math.max(0, removedCount - completed - contraction);
+    // Match surviving cars in order; unload the other cars front to back.
+    const visualCars: { color: number; distance: number }[] = [];
+    if (unload) {
+      let survivor = 0;
+      let removed = 0;
+      for (let j = 0; j < unload.oldCars.length; j++) {
+        const color = unload.oldCars[j]!;
+        const keep = survivor < this.s.cars.length && color === this.s.cars[survivor];
+        if (keep) survivor++;
+        const shift = Math.min(removed, completed) + (removed > completed ? contraction : 0);
+        if (keep || removed > completed) visualCars.push({ color, distance: j + 0.5 - shift });
+        if (!keep) removed++;
+      }
+    }
+    const N = logical.length + Math.ceil(extra);
     if (N < 1) return null;
 
-    const { pts, cum, headArc } = this.buildRoutePolyline();
+    const route = unload ? { pts: unload.pts, cum: polylineCumulative(unload.pts) } : null;
+    const { pts, cum, headArc } = route
+      ? { ...route, headArc: route.cum[route.cum.length - 1]! }
+      : this.buildRoutePolyline();
     if (!pts.length) return null;
 
     const pitch = this.cs;
-    const expectedBodyLen = Math.max(0, (N - 1) * pitch);
+    const expectedBodyLen = Math.max(0, (logical.length - 1 + extra) * pitch);
+    const partDistance = (i: number) => Math.min(i * pitch, expectedBodyLen);
     let offRoadVerts = 0;
     for (const p of pts) {
       const c = this.cellAt(p.x, p.y);
@@ -932,15 +960,16 @@ export class SnackyEngine {
     const spacings: number[] = [];
 
     for (let i = 0; i < N; i++) {
-      const p = sampleArc(pts, cum, headArc - i * pitch);
+      const p = sampleArc(pts, cum, headArc - partDistance(i));
       vis.push(p);
       const at = this.cellAt(p.x, p.y);
       path.push(at >= 0 ? at : logical[Math.min(i, N - 1)]!);
-      carByPart.push(i === 0 ? -1 : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
+      carByPart.push(i === 0 ? -1 : unload ? (visualCars[i - 1]?.color ?? -1) : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
       if (i > 0) {
         const d = Math.hypot(p.x - vis[i - 1]!.x, p.y - vis[i - 1]!.y);
         spacings.push(d);
-        fruitPos.push(sampleArc(pts, cum, headArc - (i - 0.5) * pitch));
+        const fruitDistance = (unload ? (visualCars[i - 1]?.distance ?? i - 0.5) : i - 0.5) * pitch;
+        fruitPos.push(sampleArc(pts, cum, headArc - Math.min(fruitDistance, expectedBodyLen)));
       }
       te.push(0);
     }
@@ -950,8 +979,8 @@ export class SnackyEngine {
     let maxArcLinkDev = 0;
     let maxPolylineStretchDev = 0;
     for (let i = 1; i < N; i++) {
-      const d0 = headArc - i * pitch;
-      const d1 = headArc - (i - 1) * pitch;
+      const d0 = headArc - partDistance(i);
+      const d1 = headArc - partDistance(i - 1);
       const poly = extractArcSegment(pts, cum, d0, d1);
       const legs = splitPolylineByFlag(poly, (leg) => this.legPassesUnder(poly[leg]!, poly[leg + 1]!));
       const under = legs.some((l) => l.under);
@@ -1443,7 +1472,8 @@ export class SnackyEngine {
         this.tone(620 + Math.min(this.s.cars.length, 20) * 14, 0.08, "triangle", 0.05, 900);
         haptic("nibble");
       }
-      this.carPulse = this.s.cars.map((_, ci) => 0.32 + ci * 0.028);
+      // Keep carried fruit visually steady when a new fruit joins the tail.
+      this.carPulse = [];
       const eatenFi = this.L.fruitIdx[this.s.head];
       if (eatenFi >= 0) this.fruitPop.delete(eatenFi);
     }
@@ -1484,11 +1514,17 @@ export class SnackyEngine {
       this.prevPath = this.path(this.s);
     }
     const last = this.slideSteps[this.slideSteps.length - 1]!;
+    const beforeLast = this.slideSteps.length > 1
+      ? this.slideSteps[this.slideSteps.length - 2]!.state : this.slideStart;
+    const unload = last.delivered > 0 && beforeLast.cars.length > this.s.cars.length
+      ? { pts: this.buildRoutePolyline().pts, oldCars: [...beforeLast.cars], elapsed: 0, crateCell: last.crateCell }
+      : null;
     const onJunctionDot = this.L.dot[this.s.head] === 1;
     const pause = this.slideEndsStop && (onJunctionDot || last.delivered > 0);
     const lastDir = this.slideDirs[this.slideDirs.length - 1];
     if (lastDir !== undefined) this.dir = lastDir;
     this.clearSlideTrace();
+    this.unloadVisual = unload;
     this.sliding = false;
     this.acc = 0;
     this.prevPath = this.path(this.s);
@@ -1812,6 +1848,12 @@ export class SnackyEngine {
   // ---------- update ----------
   private update(dt: number) {
     this.t += dt;
+    for (const f of this.quickUnload) f.elapsed += dt;
+    this.quickUnload = this.quickUnload.filter(f => f.elapsed < 0.24);
+    if (this.unloadVisual) {
+      this.unloadVisual.elapsed += dt;
+      if (this.unloadVisual.elapsed >= 0.12 * Math.max(1, this.unloadVisual.oldCars.length - this.s.cars.length)) this.unloadVisual = null;
+    }
     this.shake = Math.max(0, this.shake - dt * 1.5);
     this.banner = Math.max(0, this.banner - dt);
     this.impactSquash = Math.max(0, this.impactSquash - dt);
@@ -3334,10 +3376,12 @@ export class SnackyEngine {
         x: (vis[i - 1]!.x + vis[i]!.x) / 2,
         y: (vis[i - 1]!.y + vis[i]!.y) / 2,
       };
-      const arc =
-        pass === "over"
-          ? this.bridgeArcDy(cur[i]! ?? frame?.path[i] ?? -1, frame?.te[i] ?? 0.5)
-          : 0;
+      // Project the fruit at its own route position, not at the following body joint.
+      // Use the same bridge projection as the body stroke.
+      const fruitCell = this.cellAt(fp.x, fp.y);
+      const arc = pass === "over" && fruitCell >= 0
+        ? this.bridgeArcDy(fruitCell, 0.5)
+        : 0;
       this.fruitBall(fp.x, fp.y + arc, cs * FRUIT_RADIUS * ps, k, true);
     }
 
@@ -3621,14 +3665,14 @@ export class SnackyEngine {
       this.drawCrate(c.cell, c.k, c.count, 1 + u * 0.25 - u * u * 0.9, 1 - u);
     }
 
-    const clipPath = this.trainClipPath();
     this.renderFlags = readRenderDebugFlags();
-    const noDe = this.renderFlags.noDeadEndClip;
     const noBridge = this.renderFlags.noBridgeClip;
 
+    // Never mask the entire train to trim a head/tail cap. A dead-end
+    // rectangle can overlap other valid road cells and erase internal links.
+    // The continuous body renderer already handles exposed endpoint caps.
     const drawUnder = () => {
       this.ctx.save();
-      if (!noDe) this.clipTrainAtDeadEnds(clipPath);
       this.drawTrain("under");
       this.ctx.restore();
     };
@@ -3637,11 +3681,18 @@ export class SnackyEngine {
     else this.clipUnderBridges(drawUnder);
     this.drawBridgeDecks();
     this.ctx.save();
-    if (!noDe) this.clipTrainAtDeadEnds(clipPath);
     this.drawTrain("over");
     this.ctx.restore();
     this.recordRenderDiagnostics();
     this.drawMagnet();
+    for (const f of this.quickUnload) {
+      const u = clamp(f.elapsed / 0.24, 0, 1);
+      const e = this.easeOut(u);
+      ctx.save();
+      ctx.globalAlpha = 1 - u * u;
+      this.fruitBall(f.x + (f.tx - f.x) * e, f.y + (f.ty - f.y) * e - Math.sin(Math.PI * u) * cs * 0.35, cs * FRUIT_RADIUS * (1 - 0.65 * u), f.color, false);
+      ctx.restore();
+    }
 
     for (const p of this.particles) {
       const a = 1 - p.life / p.max;

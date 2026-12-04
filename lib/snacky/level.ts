@@ -281,6 +281,8 @@ export function passableDirs(L: Level, s: State, cell: number, backDir: number):
   const out: number[] = [];
   for (let d = 0; d < 4; d++) {
     if (d === backDir) continue;
+    // A grade-separated crossing has only the straight-through exit.
+    if (L.bridge[cell] >= 0 && d !== (backDir + 2) % 4) continue;
     const x = (cell % cols) + DX[d];
     const y = Math.floor(cell / cols) + DY[d];
     if (x < 0 || y < 0 || x >= cols || y >= rows) continue;
@@ -426,7 +428,8 @@ export function stepOnce(L: Level, s: State, d: number): Move {
   }
 
   const state: State = { head: next, body, cars, mask, gf, sq: s.sq, dl: s.dl };
-  const dock = dockBeside(L, state, next);
+  // A crossing is transit-only; docking must happen on an ordinary road.
+  const dock = L.bridge[next] >= 0 ? null : dockBeside(L, state, next);
   if (dock) {
     return {
       state: dock.state,
@@ -468,7 +471,7 @@ export function slideWithTrace(L: Level, s: State, d: number): SlideTrace {
     const r = stepOnce(L, cur, dir);
     if (r === "body") return { ok: false, kind: "body" };
     if (r === "wall") {
-      if (!moved) return { ok: false, kind: "none" };
+      if (!moved || L.bridge[cur.head] >= 0) return { ok: false, kind: "none" };
       break;
     }
     dirs.push(dir);
@@ -477,6 +480,10 @@ export function slideWithTrace(L: Level, s: State, d: number): SlideTrace {
     assertTrainOnRoad(L, cur);
     if (r.moved || r.delivered > 0) moved = true;
     if (r.stop) return { ok: true, steps, dirs, final: cur, stopped: true };
+    if (L.bridge[cur.head] >= 0) {
+      // Continue on the incoming axis. Never stop or auto-turn at a crossing.
+      continue;
+    }
     const back = (dir + 2) % 4;
     const exits = passableDirs(L, cur, cur.head, back);
     if (exits.length === 0) return { ok: true, steps, dirs, final: cur, stopped: true };
