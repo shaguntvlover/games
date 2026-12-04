@@ -1453,7 +1453,8 @@ export class SnackyEngine {
         this.tone(620 + Math.min(this.s.cars.length, 20) * 14, 0.08, "triangle", 0.05, 900);
         haptic("nibble");
       }
-      this.carPulse = this.s.cars.map((_, ci) => 0.32 + ci * 0.028);
+      // Keep carried fruit visually steady when a new fruit joins the tail.
+      this.carPulse = [];
       const eatenFi = this.L.fruitIdx[this.s.head];
       if (eatenFi >= 0) this.fruitPop.delete(eatenFi);
     }
