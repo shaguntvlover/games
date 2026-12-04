@@ -124,7 +124,8 @@ export const MAGNET_RADIUS = 3.5;
 const STOP_SLOW = 1.4;
 const SEG_LAG = 0.11;
 /** Apply discrete slide step (pickup, mask) once animation passes this fraction of the segment. */
-const SLIDE_STEP_APPLY = 0.5;
+// Apply gameplay growth at the animated cell arrival.
+const SLIDE_STEP_APPLY = 1;
 const SETTLE_DURATION = 0.22;
 const IMPACT_SQUASH = 0.11;
 /** A regeneration adds at least this many fruit, and a level starts with at least this many on the field. */
@@ -818,49 +819,30 @@ export class SnackyEngine {
   private buildRoutePolyline(): {
     pts: { x: number; y: number }[];
     cum: number[];
-    /** Arc length to the animated head (may be before a forward track extension). */
+    /** Arc length to the animated head. */
     headArc: number;
   } {
     const pts: { x: number; y: number }[] = [];
     if (this.sliding && this.slideStart && this.slideSteps.length && this.slideCells.length) {
-      const cur = this.path(this.s);
+      // Build from the frozen starting body and chronological head trace.
+      const start = this.path(this.slideStart);
+      for (let i = start.length - 1; i >= 0; i--) {
+        this.pushRouteCell(pts, start[i]!);
+      }
       const n = this.slideSteps.length;
-      const f = this.headSlideT();
-      const u = Math.min(f * n, Math.max(0, n - 1e-9));
-      const seg = Math.min(Math.floor(u), Math.max(0, this.slideCells.length - 2));
-      const lt = u - seg;
-      const t = this.moveEase ? this.easeOut(lt) : this.easeInOut(lt);
+      const u = Math.min(n, Math.max(0, this.headSlideT() * n));
+      const seg = Math.min(Math.floor(u), n - 1);
+      for (let i = 1; i <= seg; i++) {
+        this.pushRouteCell(pts, this.slideCells[i]!);
+      }
       const cellA = this.slideCells[seg]!;
       const cellB = this.slideCells[seg + 1] ?? cellA;
-      if (this.travelRoute.length >= 1) {
-        for (const p of this.travelRoute) this.pushRoutePoint(pts, p);
-        if (pts.length) pts.pop();
-      } else {
-        const start = this.path(this.slideStart);
-        for (let i = cur.length - 1; i >= start.length; i--) {
-          this.pushRouteCell(pts, cur[i]!);
-        }
-        for (let i = start.length - 1; i >= 1; i--) {
-          this.pushRouteCell(pts, start[i]!);
-        }
-      }
-      for (let s = 0; s <= seg; s++) {
-        this.pushRouteCell(pts, this.slideCells[s]!);
-      }
-      this.pushRoutePoint(pts, this.lerpTrack(cellA, cellB, t));
-      const cumHead = polylineCumulative(pts);
-      const headArc = cumHead[cumHead.length - 1]!;
-      const needLen = Math.max(0, (cur.length - 1) * this.cs);
-      if (headArc + 1e-3 < needLen && cellB !== cellA) {
-        this.pushRouteCell(pts, cellB);
-      }
-      let k = seg + 2;
-      while (headArc + 1e-3 < needLen && k < this.slideCells.length) {
-        this.pushRouteCell(pts, this.slideCells[k]!);
-        k++;
-      }
+      // Global easing is already applied by headSlideT.
+      const head = this.lerpTrack(cellA, cellB, u - seg);
+      const tip = pts[pts.length - 1]!;
+      if (head.x !== tip.x || head.y !== tip.y) pts.push(head);
       const cum = polylineCumulative(pts);
-      return { pts, cum, headArc };
+      return { pts, cum, headArc: cum[cum.length - 1]! };
     } else {
       const logical = this.path(this.s);
       const headT = this.headSlideT();
