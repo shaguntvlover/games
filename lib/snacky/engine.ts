@@ -3316,10 +3316,12 @@ export class SnackyEngine {
         x: (vis[i - 1]!.x + vis[i]!.x) / 2,
         y: (vis[i - 1]!.y + vis[i]!.y) / 2,
       };
-      const arc =
-        pass === "over"
-          ? this.bridgeArcDy(cur[i]! ?? frame?.path[i] ?? -1, frame?.te[i] ?? 0.5)
-          : 0;
+      // Project the fruit at its own route position, not at the following body joint.
+      // Use the same bridge projection as the body stroke.
+      const fruitCell = this.cellAt(fp.x, fp.y);
+      const arc = pass === "over" && fruitCell >= 0
+        ? this.bridgeArcDy(fruitCell, 0.5)
+        : 0;
       this.fruitBall(fp.x, fp.y + arc, cs * FRUIT_RADIUS * ps, k, true);
     }
 
