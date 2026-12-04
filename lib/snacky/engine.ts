@@ -896,8 +896,25 @@ export class SnackyEngine {
   private buildVisualTrainFrame(): VisualTrainFrame | null {
     const logical = this.path(this.s);
     const unload = !this.sliding ? this.unloadVisual : null;
-    const remaining = unload ? 1 - this.easeOut(clamp(unload.elapsed / 0.25, 0, 1)) : 0;
-    const extra = unload ? Math.max(0, unload.oldCars.length - this.s.cars.length) * remaining : 0;
+    const removedCount = unload ? Math.max(0, unload.oldCars.length - this.s.cars.length) : 0;
+    const progress = unload ? Math.min(removedCount, unload.elapsed / 0.12) : 0;
+    const completed = Math.floor(progress);
+    const contraction = this.easeOut(progress - completed);
+    const extra = Math.max(0, removedCount - completed - contraction);
+    // Match surviving cars in order; unload the other cars front to back.
+    const visualCars: { color: number; distance: number }[] = [];
+    if (unload) {
+      let survivor = 0;
+      let removed = 0;
+      for (let j = 0; j < unload.oldCars.length; j++) {
+        const color = unload.oldCars[j]!;
+        const keep = survivor < this.s.cars.length && color === this.s.cars[survivor];
+        if (keep) survivor++;
+        const shift = Math.min(removed, completed) + (removed > completed ? contraction : 0);
+        if (keep || removed > completed) visualCars.push({ color, distance: j + 0.5 - shift });
+        if (!keep) removed++;
+      }
+    }
     const N = logical.length + Math.ceil(extra);
     if (N < 1) return null;
 
@@ -910,7 +927,6 @@ export class SnackyEngine {
     const pitch = this.cs;
     const expectedBodyLen = Math.max(0, (logical.length - 1 + extra) * pitch);
     const partDistance = (i: number) => Math.min(i * pitch, expectedBodyLen);
-    let oldCarIndex = 0;
     let offRoadVerts = 0;
     for (const p of pts) {
       const c = this.cellAt(p.x, p.y);
@@ -929,18 +945,11 @@ export class SnackyEngine {
       vis.push(p);
       const at = this.cellAt(p.x, p.y);
       path.push(at >= 0 ? at : logical[Math.min(i, N - 1)]!);
-      carByPart.push(i === 0 ? -1 : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
+      carByPart.push(i === 0 ? -1 : unload ? (visualCars[i - 1]?.color ?? -1) : i - 1 < this.s.cars.length ? this.s.cars[i - 1]! : -1);
       if (i > 0) {
         const d = Math.hypot(p.x - vis[i - 1]!.x, p.y - vis[i - 1]!.y);
         spacings.push(d);
-        let fruitDistance = (i - 0.5) * pitch;
-        if (unload && i <= this.s.cars.length) {
-          const found = unload.oldCars.indexOf(this.s.cars[i - 1]!, oldCarIndex);
-          if (found >= 0) {
-            oldCarIndex = found + 1;
-            fruitDistance += (found - (i - 1)) * pitch * remaining;
-          }
-        }
+        const fruitDistance = (unload ? (visualCars[i - 1]?.distance ?? i - 0.5) : i - 0.5) * pitch;
         fruitPos.push(sampleArc(pts, cum, headArc - Math.min(fruitDistance, expectedBodyLen)));
       }
       te.push(0);
@@ -1821,7 +1830,7 @@ export class SnackyEngine {
     this.t += dt;
     if (this.unloadVisual) {
       this.unloadVisual.elapsed += dt;
-      if (this.unloadVisual.elapsed >= 0.25) this.unloadVisual = null;
+      if (this.unloadVisual.elapsed >= 0.12 * Math.max(1, this.unloadVisual.oldCars.length - this.s.cars.length)) this.unloadVisual = null;
     }
     this.shake = Math.max(0, this.shake - dt * 1.5);
     this.banner = Math.max(0, this.banner - dt);
