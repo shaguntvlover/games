@@ -915,13 +915,7 @@ export class SnackyEngine {
         if (!keep) removed++;
       }
     }
-    // During a growth step the tail stays put while the head advances.
-    // Reserve fractional body length before the logical fruit is appended at arrival.
-    const travel = this.sliding ? this.headSlideT() * this.slideSteps.length : 0;
-    const nextStep = this.sliding ? this.slideSteps[this.slideApplied] : undefined;
-    const growth = nextStep && nextStep.ate >= 0
-      ? clamp(travel - this.slideApplied, 0, 1) : 0;
-    const N = logical.length + Math.ceil(extra + growth);
+    const N = logical.length + Math.ceil(extra);
     if (N < 1) return null;
 
     const route = unload ? { pts: unload.pts, cum: polylineCumulative(unload.pts) } : null;
@@ -931,7 +925,7 @@ export class SnackyEngine {
     if (!pts.length) return null;
 
     const pitch = this.cs;
-    const expectedBodyLen = Math.max(0, (logical.length - 1 + extra + growth) * pitch);
+    const expectedBodyLen = Math.max(0, (logical.length - 1 + extra) * pitch);
     const partDistance = (i: number) => Math.min(i * pitch, expectedBodyLen);
     let offRoadVerts = 0;
     for (const p of pts) {
